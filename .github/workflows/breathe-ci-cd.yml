@@ -54,7 +54,7 @@ jobs:
 
       - name: Install Backend Dependencies
         run: |
-          uv pip install --system -r requirements.txt
+          uv pip install --system -r requirements.txt "pytest>=8.0.0" "pytest-asyncio>=0.23.0"
 
       - name: Run Pytest Test Suite
         env:
