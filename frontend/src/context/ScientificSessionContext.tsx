@@ -100,8 +100,9 @@ function useScientificState() {
     if (!plan) return;
     const target = Math.max(0, Math.min(plan.wire.steps - 1, Math.round(step)));
     const index = plan.wire.slots.findIndex(s => target >= s.first && target < s.end);
+    if (index < 0) return;
     const timeline = controls.reverse ? plan.wire.steps - 1 - target : target;
-    const ready = frame?.timestamp === plan.wire.slots[index].timestamp && !mapBusy;
+    const ready = frame?.timestamp === plan.wire.slots[index]?.timestamp && !mapBusy;
     player.current?.horizon(ready ? horizon(index) : 0); player.current?.seek(timeline);
     setTick(previous => ({ ...previous, step: target, cursor: timeline / plan.wire.steps * plan.wire.selection.duration, done: false }));
   }, [plan, controls.reverse, frame, mapBusy, horizon]);

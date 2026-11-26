@@ -1442,7 +1442,12 @@ export interface BackendRegionResponse {
   };
   displayUnit?: string;
   isMock?: boolean;
-  provenance?: { sourceName?: string };
+  provenance?: {
+    sourceName?: string;
+    productVersion?: string;
+    provider?: string;
+    sourceUrl?: string;
+  };
   series?: number[] | null;
 }
 
@@ -1708,7 +1713,8 @@ export async function fetchBackendRegionStats(
   bounds: GeoBounds,
   polygon: GeoPoint[],
   boundaryGeometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  targetTimestamp?: string
 ): Promise<RegionStats> {
   if (signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
@@ -1720,7 +1726,7 @@ export async function fetchBackendRegionStats(
   }
 
   const safeIndex = Math.max(0, Math.min(timeSlots.length - 1, timeIndex));
-  const timestamp = timeSlots[safeIndex] ?? "2026-11-12T00:30:00Z";
+  const timestamp = targetTimestamp ?? timeSlots[safeIndex] ?? "2026-11-12T00:30:00Z";
 
   if (Date.now() < backendUnavailableUntil) {
     return samplePolygonStats(layerKey, timeIndex, polygon, boundaryGeometry);
@@ -1807,7 +1813,11 @@ export async function fetchBackendRegionStats(
       coveragePct,
       timestamp,
       sourceKind: "backend-netcdf",
-      sourceLabel: payload.provenance?.sourceName ?? "Backend NetCDF-4 ROI",
+      sourceLabel:
+        payload.provenance?.sourceName ??
+        payload.provenance?.productVersion ??
+        payload.provenance?.provider ??
+        "Backend NetCDF-4 ROI",
       isMock: Boolean(payload.isMock),
       loading: false,
     };

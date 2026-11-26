@@ -17,6 +17,9 @@ export interface Observation {
   /** Visual representation URL (satellite composite, heat map layer, or placeholder) */
   imageUrl: string;
 
+  /** Local offline fallback visual representation URL when exported by the map renderer */
+  offlineImageUrl?: string;
+
   /** Numeric measurement value */
   value: number;
 

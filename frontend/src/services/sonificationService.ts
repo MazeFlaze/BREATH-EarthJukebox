@@ -153,6 +153,8 @@ export class SonificationService {
 
   private schedulerTimer: number | null = null;
   private rafId: number | null = null;
+  private scanRafId: number | null = null;
+  private scanVisualUntilMs = 0;
   private stepCursor = 0;
   private nextNoteTime = 0;
   private elapsedSec = 0;
@@ -536,6 +538,64 @@ export class SonificationService {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.scanRafId !== null) {
+      window.cancelAnimationFrame(this.scanRafId);
+      this.scanRafId = null;
+    }
+  }
+
+  private sampleAnalyserVisuals(): { rms: number; centroid: number } {
+    let rms = 0;
+    let centroid = 0.4;
+    if (this.analyser && this.timeDomainBuf && this.freqDomainBuf) {
+      this.analyser.getFloatTimeDomainData(this.timeDomainBuf);
+      this.analyser.getByteFrequencyData(this.freqDomainBuf);
+
+      let sqSum = 0;
+      const stepT = Math.max(1, Math.floor(this.timeDomainBuf.length / 64));
+      for (let i = 0; i < 64; i += 1) {
+        const sample = this.timeDomainBuf[Math.min(this.timeDomainBuf.length - 1, i * stepT)];
+        this.visualWaveform[i] = Math.max(-1, Math.min(1, sample * 2.8));
+        sqSum += sample * sample;
+      }
+      rms = Math.min(1, Math.sqrt(sqSum / 64) * 3.8);
+
+      let weightedIdx = 0;
+      let magSum = 0;
+      const usable = Math.min(96, this.freqDomainBuf.length);
+      const stepF = Math.max(1, Math.floor(usable / 32));
+      for (let i = 0; i < 32; i += 1) {
+        const mag = this.freqDomainBuf[Math.min(usable - 1, i * stepF)] / 255;
+        this.visualSpectrum[i] = mag;
+        weightedIdx += mag * i;
+        magSum += mag;
+      }
+      centroid = magSum > 0.01 ? clamp01(weightedIdx / (magSum * 31)) : 0.35;
+    }
+    return { rms, centroid };
+  }
+
+  private ensureScanVisualLoop(): void {
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    if (this.rafId !== null || this.scanRafId !== null) {
+      return;
+    }
+    const tickScanVisuals = (nowMs: number) => {
+      if (nowMs > this.scanVisualUntilMs || this.rafId !== null) {
+        this.scanRafId = null;
+        return;
+      }
+      const { rms, centroid } = this.sampleAnalyserVisuals();
+      this.visualFrame.rms = rms;
+      this.visualFrame.spectralCentroid = centroid;
+      this.clockState.rms = rms;
+      this.clockState.spectralCentroid = centroid;
+      this.emitVisuals();
+      this.scanRafId = window.requestAnimationFrame(tickScanVisuals);
+    };
+    this.scanRafId = window.requestAnimationFrame(tickScanVisuals);
   }
 
   public syncPreviewSpec(spec: AudioCompositionSpec): void {
@@ -828,10 +888,20 @@ export class SonificationService {
       ...this.clockState,
       activeFrequencyHz: Number(lastLeadFreq.toFixed(1)),
     };
+    this.emitClock();
+
+    if (typeof performance !== "undefined") {
+      this.scanVisualUntilMs = Math.max(this.scanVisualUntilMs, performance.now() + cleanupDelayMs + 80);
+      this.ensureScanVisualLoop();
+    }
   }
 
   public endSpatialScan(): void {
-    // Voices naturally decay within ~0.4s; no drone sustain to tear down.
+    if (this.scanRafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.scanRafId);
+      this.scanRafId = null;
+    }
+    this.scanVisualUntilMs = 0;
   }
 
   public destroy(): void {

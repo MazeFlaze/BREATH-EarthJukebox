@@ -54,7 +54,11 @@ class DataService {
 
           if (response.ok) {
             const remoteData = (await response.json()) as Dataset;
-            if (remoteData && Array.isArray(remoteData.observations)) {
+            if (
+              remoteData &&
+              Array.isArray(remoteData.observations) &&
+              !(this.currentDataset.isMock === false && remoteData.isMock === true)
+            ) {
               this.currentDataset = remoteData;
             }
           }

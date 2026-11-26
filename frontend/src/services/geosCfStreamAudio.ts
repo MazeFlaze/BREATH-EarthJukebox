@@ -17,7 +17,11 @@ export class GeosCfStreamAudio {
   async play(frames: DetailFrames, duration: number, controls: DetailControls, startStep = 0, previewSeconds?: number, horizonSeconds?: number) {
     if (this.disposed) return;
     this.stop(); const token = this.generation;
-    if (!this.context) this.context = this.sharedContext ? this.sharedContext() : new AudioContext();
+    const nextContext = this.sharedContext ? this.sharedContext() : (this.context ?? new AudioContext());
+    if (this.context !== nextContext) {
+      this.context = nextContext;
+      this.module = null;
+    }
     const context = this.context;
     const unlocked = context.resume();
     this.module ??= context.audioWorklet.addModule('/audio/geos-cf-stream.worklet.mjs').catch(cause => { this.module = null; throw cause; });

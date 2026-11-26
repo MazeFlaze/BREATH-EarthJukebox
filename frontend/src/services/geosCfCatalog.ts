@@ -28,7 +28,9 @@ export class SnapshotCache {
       const value = this.items.get(entry.id)!;
       this.items.delete(entry.id); this.items.set(entry.id, value); return value;
     }
-    if (entry.status !== "ready" || !entry.snapshot_url?.startsWith("/data/")) throw new Error("Snapshot chưa được xác minh hoặc không còn trên đĩa");
+    if (entry.status !== "ready" || typeof entry.snapshot_url !== "string" || !entry.snapshot_url.startsWith("/data/")) {
+      throw new Error("Snapshot chưa được xác minh hoặc không còn trên đĩa");
+    }
     const response = await fetch(entry.snapshot_url);
     if (!response.ok) throw new Error(`Không tải được snapshot: HTTP ${response.status}`);
     const data = await response.json() as CatalogSnapshot;
@@ -51,13 +53,17 @@ export function enrich(snapshot: CatalogSnapshot, pollutant: Pollutant, mode: "g
 /** Fixed location, chronological UTC. Missing hours are explicit events with no source hash. */
 export async function temporalSeries(entries: CatalogEntry[], cache: SnapshotCache, pollutant: Pollutant, cell: string,
   isCurrent: () => boolean = () => true): Promise<FrozenEvent[]> {
-  const sorted = [...entries].sort((a, b) => a.timestamp_utc!.localeCompare(b.timestamp_utc!));
+  const withTimestamp = entries.filter((e) => typeof e.timestamp_utc === "string" && e.timestamp_utc.length > 0);
+  const sorted = [...withTimestamp].sort((a, b) => a.timestamp_utc!.localeCompare(b.timestamp_utc!));
   if (sorted.length < 2) throw new Error("Cần ít nhất hai snapshot thật trong khoảng đã chọn");
   if ((Date.parse(sorted[sorted.length - 1].timestamp_utc!) - Date.parse(sorted[0].timestamp_utc!)) / 3600000 > 47) throw new Error("Chọn cửa sổ tối đa 48 giờ cho một lượt nghe Temporal");
   const result: FrozenEvent[] = [];
   let previous: FrozenEvent | undefined;
   for (const entry of sorted) {
     if (!isCurrent()) throw new Error("Temporal preparation cancelled");
+    if (entry.status !== "ready" || typeof entry.snapshot_url !== "string" || !entry.snapshot_url.startsWith("/data/")) {
+      throw new Error("Snapshot chưa được xác minh hoặc không còn trên đĩa");
+    }
     const snapshot = await cache.load(entry);
     if (!isCurrent()) throw new Error("Temporal preparation cancelled");
     const mode = cell === "A" || cell === "B" ? "region" : "global";

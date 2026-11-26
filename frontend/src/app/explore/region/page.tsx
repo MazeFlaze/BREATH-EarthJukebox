@@ -15,7 +15,21 @@ import {
   Square,
   Undo2,
 } from "lucide-react";
-import { GeoMap, type MapDrawTool } from "@/components/breathe/GeoMap";
+import dynamic from "next/dynamic";
+import type { MapDrawTool } from "@/components/breathe/GeoMap";
+import { GlobeLoadingOverlay } from "@/components/breathe/GlobeLoadingOverlay";
+
+const GeoMap = dynamic(
+  () => import("@/components/breathe/GeoMap").then((mod) => mod.GeoMap),
+  {
+    ssr: false,
+    loading: () => (
+      <div style={{ position: "relative", width: "100%", height: "100%", minHeight: "540px" }}>
+        <GlobeLoadingOverlay visible={true} isLightBasemap={true} label="Loading boundary editor map" />
+      </div>
+    ),
+  }
+);
 import { BasemapSwitcher, DataBadge, Legend, SiteFooter, TerritorySelect, Timeline } from "@/components/breathe/SharedUI";
 import { AudioTransport } from "@/components/breathe/SoundVisuals";
 import { useBreathe } from "@/context/BreatheContext";
@@ -35,6 +49,7 @@ export default function RegionPage() {
     camera,
     mapping,
     regionStats,
+    availableTimestamps,
     canUndoPolygon,
     canRedoPolygon,
     setTimeIndex,
@@ -58,6 +73,7 @@ export default function RegionPage() {
   const layerDef = getLayerDefinition(activeLayer);
   const pm25Restriction = getLayerRestriction("PM25_RH35");
   const spec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
+  const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
 
   useEffect(() => {
     if (didFrameOnMountRef.current) return;
@@ -71,10 +87,10 @@ export default function RegionPage() {
   useEffect(() => {
     if (!timelinePlaying) return;
     const id = window.setInterval(() => {
-      setTimeIndex((prev) => (prev + 1) % timeSlots.length);
+      setTimeIndex((prev) => (prev + 1) % activeTimeSlots.length);
     }, 1500);
     return () => window.clearInterval(id);
-  }, [timelinePlaying, setTimeIndex]);
+  }, [timelinePlaying, setTimeIndex, activeTimeSlots.length]);
 
   return (
     <div className="b-page">
@@ -250,6 +266,7 @@ export default function RegionPage() {
             onChange={setTimeIndex}
             playing={timelinePlaying}
             onTogglePlay={() => setTimelinePlaying((v) => !v)}
+            timestamps={activeTimeSlots}
           />
         </div>
 

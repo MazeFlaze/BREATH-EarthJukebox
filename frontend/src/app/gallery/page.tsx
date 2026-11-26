@@ -87,6 +87,11 @@ export default function GalleryPage() {
 
   const [selectedId, setSelectedId] = useState<string>(galleryWorks[0].id);
 
+  const myWorksCount = useMemo(
+    () => allWorks.filter((w) => w.isUserSaved || bookmarkedIds.includes(w.id)).length,
+    [allWorks, bookmarkedIds]
+  );
+
   const tabWorks = useMemo(() => {
     if (tab === "mine") {
       return allWorks.filter((w) => w.isUserSaved || bookmarkedIds.includes(w.id));
@@ -184,7 +189,7 @@ export default function GalleryPage() {
                 { key: "curated", label: "Curated" },
                 { key: "trending", label: "Trending" },
                 { key: "recent", label: "Recent" },
-                { key: "mine", label: `My Works (${savedWorks.length + bookmarkedIds.length})` },
+                { key: "mine", label: `My Works (${myWorksCount})` },
               ].map((item) => (
                 <button
                   key={item.key}

@@ -45,6 +45,7 @@ function ScientificPlayback({ variant }: { variant: 'explore' | 'studio' }) {
   const choose = (index: number, r: number, col: number, confirm = false) => {
     setRegion(index); setSelected(previous => previous.map((p, i) => i === index ? [r, col] : p));
     const v = maps[index];
+    if (!v) return;
     if (roi && confirm) {
       if (!anchor || anchor[0] !== index) { setAnchor([index, r, col]); return; }
       const [r0, r1] = [Math.min(r, anchor[1]), Math.max(r, anchor[1])], [c0, c1] = [Math.min(col, anchor[2]), Math.max(col, anchor[2])];

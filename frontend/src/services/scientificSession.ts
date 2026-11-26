@@ -38,12 +38,34 @@ export async function prepareScientificSession(selection: ScientificSelection, s
     if (!(value instanceof Float32Array) || value.length !== count) throw Error('Scientific plan shape mismatch: ' + key);
     return value;
   };
+  const optionalFloat32 = (key: string, count: number): Float32Array | undefined =>
+    wire.arrays[key] ? get(key, count) : undefined;
+  const optionalFloat64 = (key: string, count: number): Float64Array | undefined => {
+    if (!wire.arrays[key]) return undefined;
+    const value = decodeArray(wire.arrays[key]);
+    if (!(value instanceof Float64Array) || value.length !== count) throw Error('Scientific plan shape mismatch: ' + key);
+    return value;
+  };
+  const optionalSegmentStarts = (): number[] | undefined => {
+    if (!wire.arrays.segmentStarts) return undefined;
+    const value = decodeArray(wire.arrays.segmentStarts);
+    if (!(value instanceof Int32Array || value instanceof Uint32Array)) throw Error('Scientific plan shape mismatch: segmentStarts');
+    return Array.from(value);
+  };
   const size = wire.steps * wire.lanes;
+  const spatialGradient = optionalFloat32('spatialGradient', size);
+  const spatialCurvature = optionalFloat32('spatialCurvature', size);
+  const coordinates = optionalFloat64('coordinates', wire.steps);
+  const segmentStarts = optionalSegmentStarts();
   const frames = { steps: wire.steps, lanes: wire.lanes, mean: get('mean', size), p90: get('p90', size), spread: get('spread', size),
     coverage: get('coverage', size), contrast: get('contrast', size), positions: get('positions', wire.lanes), stepPositions: get('stepPositions', wire.steps),
     lanePanPositions: get('lanePanPositions', wire.lanes), laneBins: Array.from({ length: wire.lanes }, (_, i) => ({ start: i, end: i + 1 })),
     profile: 'focus' as const, axis: wire.selection.axis, audioMax: wire.audio_max,
     featureDomain: wire.selection.traversal === 'time' ? 'temporal' as const : 'spatial' as const,
+    ...(spatialGradient ? { spatialGradient } : {}),
+    ...(spatialCurvature ? { spatialCurvature } : {}),
+    ...(coordinates ? { coordinates } : {}),
+    ...(segmentStarts ? { segmentStarts } : {}),
     contextPlan: { ...wire.arrangement, gradient: get('contextGradient', size), curvature: get('contextCurvature', size), stepWindows: decodeArray(wire.arrays.stepWindows) as Int32Array },
   };
   if (wire.slots.at(-1)?.end !== wire.steps || wire.lane_counts.reduce((a, b) => a + b, 0) !== wire.lanes) throw Error('Invalid scientific timeline');
