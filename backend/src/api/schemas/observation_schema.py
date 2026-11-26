@@ -30,6 +30,7 @@ class ObservationSchema(BaseModel):
     variable: str = Field(..., description="Scientific variable name")
     description: str = Field(..., description="Physical description and atmospheric context")
     isMock: Optional[bool] = Field(False, description="Flag indicating if observation is synthetic prototype data")
+    offlineImageUrl: Optional[str] = Field(None, description="Optional local offline equirectangular map URL")
     coordinates: Optional[CoordinatesSchema] = None
     provenance: Optional[ProvenanceSchema] = None
 

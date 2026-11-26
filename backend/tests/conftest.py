@@ -4,6 +4,7 @@ import pytest
 import xarray as xr
 from pathlib import Path
 import os
+import shutil
 import tempfile
 
 # Never materialize fixtures into the user's NASA archive or production database.
@@ -82,3 +83,4 @@ def setup_test_environment():
             logging.getLogger(__name__).warning("Test fixture sample ingest failed: %s", exc)
 
     yield
+    shutil.rmtree(_test_root, ignore_errors=True)

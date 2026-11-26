@@ -7,7 +7,7 @@ NormalizationMethodType = Literal["fixed_reference_range", "log_scale", "quantil
 class CoordinatePair(BaseModel):
     """Geographic coordinate pair in decimal degrees."""
     lat: float = Field(..., description="Latitude between -90.0 and 90.0")
-    lon: float = Field(..., description="Longitude between -180.0 and 180.0")
+    lon: float = Field(..., ge=-360.0, le=360.0, description="Longitude between -180.0 and 180.0")
 
     @field_validator("lat")
     @classmethod
@@ -21,7 +21,7 @@ class LocationInput(BaseModel):
     """Input specification for a single location in a spatial scan."""
     id: Optional[str] = Field(None, description="Optional location identifier (e.g. 'hanoi')")
     lat: float = Field(..., ge=-90.0, le=90.0, description="Latitude between -90.0 and 90.0")
-    lon: float = Field(..., description="Longitude")
+    lon: float = Field(..., ge=-360.0, le=360.0, description="Longitude")
 
 
 class SpatialJukeboxRequest(BaseModel):
@@ -54,6 +54,7 @@ class NormalizationMeta(BaseModel):
 class ProvenanceMeta(BaseModel):
     """Traceable scientific provenance from NASA mission/model."""
     provider: str = Field(..., description="Originating scientific body (e.g. 'NASA GMAO')")
+    sourceName: Optional[str] = Field(None, description="Human-readable dataset/product source name")
     sourceUrl: str = Field(..., description="Canonical data source URL")
     productVersion: str = Field(..., description="Model/product version identifier")
     spatialResolution: Optional[str] = Field(None, description="Model grid resolution (e.g. '0.25x0.25')")

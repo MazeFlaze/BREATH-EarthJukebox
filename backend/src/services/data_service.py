@@ -18,15 +18,17 @@ class DataService:
         self.data_dir = data_dir
         self.aod_path = self.data_dir / "aod_nasa_processed.json"
         self.svs_path = self.data_dir / "svs5533_geos_cf_processed.json"
+        self.offline_geos_path = self.data_dir / "geos_cf_offline_maps.json"
 
         self._datasets: Dict[str, Optional[DatasetSchema]] = {
             "aod": None,
             "air_quality": None,
+            "svs5533": None,
         }
         self.reload()
 
     def reload(self) -> None:
-        """Loads and caches both active datasets into memory."""
+        """Loads and caches active datasets into memory."""
         # Load AOD dataset
         self._datasets["aod"] = NasaAodProcessor.load_processed_dataset(self.aod_path)
         if self._datasets["aod"]:
@@ -40,11 +42,15 @@ class DataService:
             generated = NasaSvsProcessor.generate_verified_svs_dataset()
             NasaSvsProcessor.save_processed_dataset(generated, self.svs_path)
 
-        self._datasets["air_quality"] = NasaSvsProcessor.load_processed_dataset(self.svs_path)
+        svs_dataset = NasaSvsProcessor.load_processed_dataset(self.svs_path)
+        self._datasets["svs5533"] = svs_dataset
+
+        offline_geos = NasaSvsProcessor.load_processed_dataset(self.offline_geos_path) if self.offline_geos_path.exists() else None
+        self._datasets["air_quality"] = offline_geos or svs_dataset
         if self._datasets["air_quality"]:
-            logger.info(f"Loaded SVS 5533 dataset '{self._datasets['air_quality'].id}' with {len(self._datasets['air_quality'].observations)} observations.")
+            logger.info(f"Loaded Air Quality dataset '{self._datasets['air_quality'].id}' with {len(self._datasets['air_quality'].observations)} observations.")
         else:
-            logger.warning(f"Could not load SVS dataset from {self.svs_path}.")
+            logger.warning(f"Could not load Air Quality dataset from {self.offline_geos_path} or {self.svs_path}.")
 
     def get_dataset(self, key: str = "air_quality") -> Optional[DatasetSchema]:
         """Returns the full active dataset by key ('air_quality' or 'aod')."""

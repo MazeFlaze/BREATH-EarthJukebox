@@ -8,11 +8,13 @@ try:
     from backend.src.core.database import SessionLocal
     from backend.src.models.entities import ObservationSample
     from backend.src.core.cache import app_cache
+    from backend.src.processors.netcdf_processor import NetCDFProcessor
 except ImportError:
     from src.main import app
     from src.core.database import SessionLocal
     from src.models.entities import ObservationSample
     from src.core.cache import app_cache
+    from src.processors.netcdf_processor import NetCDFProcessor
 
 client = TestClient(app)
 
@@ -85,12 +87,7 @@ def test_spatial_query_read_through_database_caching():
     app_cache.clear()
 
     # 4. Second request should hit the database without calling extract_spatial_slice
-    try:
-        patch_target = "src.processors.netcdf_processor.NetCDFProcessor.extract_spatial_slice"
-    except Exception:
-        patch_target = "backend.src.processors.netcdf_processor.NetCDFProcessor.extract_spatial_slice"
-
-    with patch(patch_target) as mock_extract:
+    with patch.object(NetCDFProcessor, "extract_spatial_slice") as mock_extract:
         res2 = client.post("/api/v1/jukebox/spatial", json=payload)
         assert res2.status_code == 200
         data2 = res2.json()
@@ -154,12 +151,7 @@ def test_temporal_query_read_through_database_caching():
     app_cache.clear()
 
     # 4. Second query must read from DB without opening NetCDF
-    try:
-        patch_target = "src.processors.netcdf_processor.NetCDFProcessor.open_dataset"
-    except Exception:
-        patch_target = "backend.src.processors.netcdf_processor.NetCDFProcessor.open_dataset"
-
-    with patch(patch_target) as mock_open:
+    with patch.object(NetCDFProcessor, "open_dataset") as mock_open:
         res2 = client.get("/api/v1/jukebox/temporal", params=params)
         assert res2.status_code == 200
         data2 = res2.json()

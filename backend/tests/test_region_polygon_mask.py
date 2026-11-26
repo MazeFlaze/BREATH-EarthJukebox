@@ -182,6 +182,8 @@ def test_region_endpoint_polygon_mask_vs_bbox_no_cache_collision(tmp_path: Path)
             if asset_row:
                 db.delete(asset_row)
                 db.commit()
+            copied = settings.DATA_STORAGE_ROOT / nc_path.name
+            copied.unlink(missing_ok=True)
 
 
 def test_region_endpoint_min_metrics_and_polygon_exclusion(tmp_path: Path):
@@ -252,8 +254,7 @@ def test_region_endpoint_min_metrics_and_polygon_exclusion(tmp_path: Path):
                 db.delete(asset_row)
                 db.commit()
             copied = settings.DATA_STORAGE_ROOT / nc_path.name
-            if copied.exists():
-                copied.unlink()
+            copied.unlink(missing_ok=True)
 
 
 def test_region_endpoint_include_series_step_cache_and_reuse(tmp_path: Path):

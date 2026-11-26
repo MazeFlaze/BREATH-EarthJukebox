@@ -141,8 +141,7 @@ def render_flat_map_png(
         display_grid = np.where(valid_mask, grid * spec["factor"], np.nan)
         masked_grid = np.ma.masked_invalid(display_grid)
 
-    cmap_obj = matplotlib.colormaps.get_cmap(spec["cmap"]).copy()
-    cmap_obj.set_bad(color="#070b14")
+    cmap_obj = matplotlib.colormaps.get_cmap(spec["cmap"]).with_extremes(bad="#070b14")
 
     fig = plt.figure(figsize=(width / RENDER_DPI, height / RENDER_DPI), dpi=RENDER_DPI)
     ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])

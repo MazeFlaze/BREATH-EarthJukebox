@@ -41,14 +41,22 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-import requests
+import httpx
 
-# Add project root to path for local module imports
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+# Add project root and backend dir to path for local module imports
+SCRIPT_DIR = Path(__file__).resolve().parent
+BACKEND_DIR = SCRIPT_DIR.parent
+PROJECT_ROOT = BACKEND_DIR.parent
+for _p in (str(PROJECT_ROOT), str(BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from backend.src.processors.nasa_aod_processor import NasaAodProcessor
-from backend.src.utils.logger import logger
+try:
+    from backend.src.processors.nasa_aod_processor import NasaAodProcessor
+    from backend.src.utils.logger import logger
+except ImportError:
+    from src.processors.nasa_aod_processor import NasaAodProcessor
+    from src.utils.logger import logger
 
 # NASA CMR API Endpoint
 CMR_GRANULES_ENDPOINT = "https://cmr.earthdata.nasa.gov/search/granules.json"
@@ -99,11 +107,11 @@ def query_nasa_cmr(
         headers["Authorization"] = f"Bearer {token}"
 
     try:
-        response = requests.get(CMR_GRANULES_ENDPOINT, params=params, headers=headers, timeout=25)
-    except requests.exceptions.Timeout:
+        response = httpx.get(CMR_GRANULES_ENDPOINT, params=params, headers=headers, timeout=25.0, follow_redirects=True)
+    except httpx.TimeoutException:
         logger.error("Request to NASA CMR API timed out (>25s). Check network connectivity.")
         raise
-    except requests.exceptions.RequestException as e:
+    except httpx.HTTPError as e:
         logger.error(f"Network error querying NASA CMR API: {e}")
         raise
 
@@ -185,22 +193,23 @@ def download_granule_file(
         auth = (username, password)
 
     try:
-        response = requests.get(url, headers=headers, auth=auth, stream=True, timeout=60)
-        # NASA URS redirects to oauth endpoint if unauthenticated
-        if response.status_code == 401 or "urs.earthdata.nasa.gov" in response.url and response.status_code != 200:
-            logger.error(
-                "Authentication required. NASA Earthdata returned HTTP 401/Redirect. "
-                "Set NASA_EARTHDATA_USERNAME and NASA_EARTHDATA_PASSWORD in backend/.env"
-            )
-            raise PermissionError("NASA Earthdata authentication required for raw file download.")
+        with httpx.Client(timeout=60.0, follow_redirects=True, auth=auth) as client:
+            with client.stream("GET", url, headers=headers) as response:
+                # NASA URS redirects to oauth endpoint if unauthenticated
+                if response.status_code == 401 or ("urs.earthdata.nasa.gov" in str(response.url) and response.status_code != 200):
+                    logger.error(
+                        "Authentication required. NASA Earthdata returned HTTP 401/Redirect. "
+                        "Set NASA_EARTHDATA_USERNAME and NASA_EARTHDATA_PASSWORD in backend/.env"
+                    )
+                    raise PermissionError("NASA Earthdata authentication required for raw file download.")
 
-        response.raise_for_status()
+                response.raise_for_status()
 
-        output_directory.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
+                output_directory.mkdir(parents=True, exist_ok=True)
+                with open(output_path, "wb") as f:
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
 
         file_size = output_path.stat().st_size
         if file_size == 0:
@@ -274,8 +283,12 @@ def main():
     args = parser.parse_args()
 
     # Mode 1: Verify existing local processed dataset
-    if args.verify_local and not args.download and not sys.argv[1:]:
-        local_path = PROJECT_ROOT / args.verify_local
+    explicit_verify = any(arg == "--verify-local" or arg.startswith("--verify-local=") for arg in sys.argv[1:])
+    if args.verify_local and not args.download and (explicit_verify or not sys.argv[1:]):
+        cand_path = Path(args.verify_local)
+        local_path = cand_path if cand_path.is_absolute() else (PROJECT_ROOT / cand_path)
+        if not local_path.exists() and (BACKEND_DIR / cand_path).exists():
+            local_path = BACKEND_DIR / cand_path
         logger.info(f"Verifying local processed dataset at {local_path}...")
         if local_path.exists():
             dataset = NasaAodProcessor.load_processed_dataset(local_path)

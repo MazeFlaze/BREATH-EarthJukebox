@@ -39,28 +39,28 @@ class GEOSCFProvider(BaseNasaProvider):
         "CO": {
             "name": "Carbon Monoxide (CO)",
             "unit": "mol mol-1",
-            "display_unit": "mol/mol",
+            "display_unit": "ppbv",
             "description": "Carbon monoxide mole fraction in dry air (MW=28.01 g/mol)",
             "type": "mole_fraction"
         },
         "NO2": {
             "name": "Nitrogen Dioxide (NO2)",
             "unit": "mol mol-1",
-            "display_unit": "mol/mol",
+            "display_unit": "ppbv",
             "description": "Nitrogen dioxide mole fraction in dry air (MW=46.01 g/mol)",
             "type": "mole_fraction"
         },
         "O3": {
             "name": "Ozone (O3)",
             "unit": "mol mol-1",
-            "display_unit": "mol/mol",
+            "display_unit": "ppbv",
             "description": "Tropospheric ozone mole fraction in dry air (MW=48.00 g/mol)",
             "type": "mole_fraction"
         },
         "SO2": {
             "name": "Sulfur Dioxide (SO2)",
             "unit": "mol mol-1",
-            "display_unit": "mol/mol",
+            "display_unit": "ppbv",
             "description": "Sulfur dioxide mole fraction in dry air (MW=64.04 g/mol)",
             "type": "mole_fraction"
         },
@@ -168,19 +168,32 @@ class GEOSCFProvider(BaseNasaProvider):
 
     def list_available_times(self) -> List[str]:
         """
-        Scans local raw storage for already-downloaded GEOS-CF granules and returns sorted ISO timestamps.
+        Scans local raw and NASA archive storage for already-downloaded GEOS-CF granules
+        and returns sorted ISO timestamps.
         """
+        from ..core.config import settings
+
+        search_dirs: List[Path] = [self.raw_storage_dir]
+        archive_root = getattr(settings, "NASA_ARCHIVE_ROOT", None)
+        if archive_root is not None and self.raw_storage_dir == settings.DATA_STORAGE_ROOT:
+            archive_path = Path(archive_root)
+            if archive_path not in search_dirs and archive_path.exists():
+                search_dirs.insert(0, archive_path)
+
         times = []
-        for file in self.raw_storage_dir.glob("GEOS.cf.ana.*.nc4"):
-            # Parse timestamp from filename: .YYYYMMDD_HH30z.
-            parts = file.name.split(".")
-            for part in parts:
-                if len(part) == 14 and part[8] == "_" and part.endswith("z"):
-                    try:
-                        dt = datetime.strptime(part, "%Y%m%d_%H%Mz").replace(tzinfo=timezone.utc)
-                        times.append(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
-                    except ValueError:
-                        pass
+        for directory in search_dirs:
+            if not directory.exists():
+                continue
+            for file in directory.glob("GEOS.cf.ana.*.nc4"):
+                # Parse timestamp from filename: .YYYYMMDD_HH30z.
+                parts = file.name.split(".")
+                for part in parts:
+                    if len(part) == 14 and part[8] == "_" and part.endswith("z"):
+                        try:
+                            dt = datetime.strptime(part, "%Y%m%d_%H%Mz").replace(tzinfo=timezone.utc)
+                            times.append(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                        except ValueError:
+                            pass
         return sorted(list(set(times)))
 
     def discover_latest_available_date(
@@ -220,7 +233,12 @@ class GEOSCFProvider(BaseNasaProvider):
         Downloads authentic NetCDF granule from NASA NCCS DataShare if not already present.
         Validates SHA256, uses atomic write (.tmp -> .nc4), and retries with backoff.
         """
-        dt = pd.to_datetime(timestamp, utc=True).to_pydatetime()
+        if not timestamp or not str(timestamp).strip():
+            raise ValueError("Timestamp must not be empty")
+        parsed_ts = pd.to_datetime(timestamp, utc=True)
+        if pd.isna(parsed_ts):
+            raise ValueError(f"Invalid timestamp: '{timestamp}'")
+        dt = parsed_ts.to_pydatetime()
         filename = self.format_granule_filename(dt)
         dest_dir = target_dir or self.raw_storage_dir
         dest_dir.mkdir(parents=True, exist_ok=True)

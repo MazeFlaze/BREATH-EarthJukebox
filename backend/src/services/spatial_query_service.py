@@ -22,7 +22,7 @@ from ..providers.geos_cf import GEOSCFProvider
 from ..repositories.dataset_repository import DatasetRepository
 from ..repositories.observation_repository import ObservationRepository
 from ..utils.logger import logger
-from ..utils.storage import get_portable_storage_path
+from ..utils.storage import get_portable_storage_path, resolve_asset_path
 from .jukebox_helpers import (
     build_normalization_meta,
     build_provenance_meta,
@@ -45,7 +45,11 @@ class SpatialQueryService:
 
         # Parse and validate timestamp
         try:
+            if not request.timestamp or not str(request.timestamp).strip():
+                raise ValueError("Empty timestamp")
             req_dt = pd.to_datetime(request.timestamp, utc=True)
+            if pd.isna(req_dt):
+                raise ValueError("NaT timestamp")
             iso_time = req_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         except Exception:
             raise HTTPException(status_code=422, detail=f"Invalid ISO 8601 timestamp: '{request.timestamp}'")
@@ -78,8 +82,14 @@ class SpatialQueryService:
         db_points_map = {}
         all_in_db = True
         for idx, loc in enumerate(request.locations):
-            grid_lat = round(round(loc.lat * 4) / 4, 2)
-            grid_lon = round(round(loc.lon * 4) / 4, 2)
+            try:
+                val_lat, val_lon = NetCDFProcessor.validate_coordinates(loc.lat, loc.lon)
+            except ValueError as ve:
+                raise HTTPException(status_code=422, detail=str(ve)) from ve
+            grid_lat = round(round(val_lat * 4) / 4, 2)
+            grid_lon = round(round(val_lon * 4) / 4, 2)
+            if grid_lon >= 180.0:
+                grid_lon = -180.0
             sample = ObservationRepository.get_sample(
                 db=db,
                 dataset_source_id=request.datasetId,
@@ -88,7 +98,7 @@ class SpatialQueryService:
                 grid_lat=grid_lat,
                 grid_lon=grid_lon,
             )
-            if sample is not None and sample.value is not None:
+            if sample is not None and (sample.value is not None or sample.quality_status == "missing"):
                 db_points_map[idx] = sample
             else:
                 all_in_db = False
@@ -134,17 +144,16 @@ class SpatialQueryService:
             return response
 
         # Step 2: Database Miss - Resolve asset file and extract from NetCDF
+        expected_filename = self.provider.format_granule_filename(req_dt.to_pydatetime())
         asset = DatasetRepository.get_asset_by_time(db, request.datasetId, req_dt.to_pydatetime())
-        file_path = None
+        file_path = resolve_asset_path(
+            asset.storage_path if asset else None,
+            asset.original_filename if asset else expected_filename,
+        )
         raw_points = None
 
-        if asset:
-            file_path = asset.resolve_path()
-
         if not file_path:
-            # Check local raw directory
-            expected_filename = self.provider.format_granule_filename(req_dt.to_pydatetime())
-            candidate_path = settings.DATA_STORAGE_ROOT / expected_filename
+            candidate_path = self.provider.raw_storage_dir / expected_filename
             if candidate_path.exists():
                 file_path = candidate_path
             else:
@@ -215,12 +224,20 @@ class SpatialQueryService:
         # Extract spatial points using NetCDFProcessor if not already extracted via OPeNDAP
         if raw_points is None:
             loc_dicts = [{"id": l.id, "lat": l.lat, "lon": l.lon} for l in request.locations]
-            raw_points = NetCDFProcessor.extract_spatial_slice(
-                file_path=file_path,
-                variable=request.variable,
-                locations=loc_dicts,
-                timestamp=iso_time,
-            )
+            try:
+                raw_points = NetCDFProcessor.extract_spatial_slice(
+                    file_path=file_path,
+                    variable=request.variable,
+                    locations=loc_dicts,
+                    timestamp=iso_time,
+                )
+            except KeyError as ke:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Variable '{request.variable}' is not available in granule for '{iso_time}': {ke}",
+                ) from ke
+            except ValueError as ve:
+                raise HTTPException(status_code=422, detail=str(ve)) from ve
 
         points: List[JukeboxPoint] = []
         for p in raw_points:
@@ -247,6 +264,7 @@ class SpatialQueryService:
                     quality_status=p["quality"],
                 )
             except Exception as e:
+                db.rollback()
                 logger.warning(f"Could not persist sample to DB: {e}")
 
             pt = JukeboxPoint(

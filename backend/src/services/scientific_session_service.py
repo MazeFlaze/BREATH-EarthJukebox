@@ -87,7 +87,7 @@ class ScientificSessionService:
         if request.traversal == "time":
             frames["coordinates"] = np.asarray([datetime.fromisoformat(s.timestamp.replace("Z", "+00:00")).timestamp() / 3600 for s in slots], dtype="<f8")
         if request.traversal == "series":
-            frames["segmentStarts"] = [s.first for s in slots]
+            frames["segmentStarts"] = np.asarray([s.first for s in slots], dtype="<i4")
         arrangement = context_plan(frames, request.duration)
         identity = hashlib.sha256(digest.encode())
         for key, value in sorted(frames.items()):
@@ -120,14 +120,19 @@ class ScientificSessionService:
         slot = plan.slots[slot_index]
         if slot.missing:
             return FrameView(timestamp=slot.timestamp, source_sha256=None, missing=True, views=[])
-        entry = next(e for e in entries if e.id == slot.source_sha256)
-        manifest, views = self._views(entry, plan.selection)
-        field = manifest.fields[plan.selection.pollutant]
-        if (manifest.calibration_version, field.unit, field.audio_max) != (plan.calibration_version, plan.unit, plan.audio_max):
-            raise HTTPException(409, "Frame no longer matches prepared calibration")
-        return FrameView(timestamp=slot.timestamp, source_sha256=slot.source_sha256, missing=False,
-                         views=[{**{key: v[key] for key in ("rows", "cols", "rowBins", "colBins", "laneBins")},
-                                 "arrays": {key: encode(v[key]) for key in ("grid", "validCounts", "totals")}} for v in views])
+        if not self._planning.acquire(blocking=False):
+            raise HTTPException(429, "Another scientific plan is being prepared; retry after it finishes", headers={"Retry-After": "5"})
+        try:
+            entry = next(e for e in entries if e.id == slot.source_sha256)
+            manifest, views = self._views(entry, plan.selection)
+            field = manifest.fields[plan.selection.pollutant]
+            if (manifest.calibration_version, field.unit, field.audio_max) != (plan.calibration_version, plan.unit, plan.audio_max):
+                raise HTTPException(409, "Frame no longer matches prepared calibration")
+            return FrameView(timestamp=slot.timestamp, source_sha256=slot.source_sha256, missing=False,
+                             views=[{**{key: v[key] for key in ("rows", "cols", "rowBins", "colBins", "laneBins")},
+                                     "arrays": {key: encode(v[key]) for key in ("grid", "validCounts", "totals")}} for v in views])
+        finally:
+            self._planning.release()
 
 
     def frame(self, request: FrameRequest) -> FrameView:
@@ -138,17 +143,22 @@ class ScientificSessionService:
         """
         if request.source_sha256 is None:
             return FrameView(timestamp=request.timestamp, source_sha256=None, missing=True, views=[])
-        entry = next((e for e in self.catalog.read().entries if e.status == "ready"
-                      and e.id == request.source_sha256 and e.timestamp_utc == request.timestamp), None)
-        if entry is None:
-            raise HTTPException(409, "Prepared source is no longer in the verified catalog; re-prepare explicitly")
-        manifest, views = self._views(entry, request.selection)
-        field = manifest.fields[request.selection.pollutant]
-        if (manifest.calibration_version, field.unit, field.audio_max) != (request.calibration_version, request.unit, request.audio_max):
-            raise HTTPException(409, "Frame calibration differs from the immutable scientific plan")
-        return FrameView(timestamp=request.timestamp, source_sha256=entry.id, missing=False,
-                         views=[{**{key: v[key] for key in ("rows", "cols", "rowBins", "colBins", "laneBins")},
-                                 "arrays": {key: encode(v[key]) for key in ("grid", "validCounts", "totals")}} for v in views])
+        if not self._planning.acquire(blocking=False):
+            raise HTTPException(429, "Another scientific plan is being prepared; retry after it finishes", headers={"Retry-After": "5"})
+        try:
+            entry = next((e for e in self.catalog.read().entries if e.status == "ready"
+                          and e.id == request.source_sha256 and e.timestamp_utc == request.timestamp), None)
+            if entry is None:
+                raise HTTPException(409, "Prepared source is no longer in the verified catalog; re-prepare explicitly")
+            manifest, views = self._views(entry, request.selection)
+            field = manifest.fields[request.selection.pollutant]
+            if (manifest.calibration_version, field.unit, field.audio_max) != (request.calibration_version, request.unit, request.audio_max):
+                raise HTTPException(409, "Frame calibration differs from the immutable scientific plan")
+            return FrameView(timestamp=request.timestamp, source_sha256=entry.id, missing=False,
+                             views=[{**{key: v[key] for key in ("rows", "cols", "rowBins", "colBins", "laneBins")},
+                                     "arrays": {key: encode(v[key]) for key in ("grid", "validCounts", "totals")}} for v in views])
+        finally:
+            self._planning.release()
 
 
 scientific_sessions = ScientificSessionService()

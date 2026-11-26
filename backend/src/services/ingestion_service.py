@@ -217,8 +217,14 @@ class IngestionService:
         Pulls authentic granules from NASA NCCS DataShare over a time range
         and ingests each into the system without evicting files mid-batch.
         """
-        start_dt = pd.to_datetime(start_time, utc=True).to_pydatetime()
-        end_dt = pd.to_datetime(end_time, utc=True).to_pydatetime()
+        if not start_time or not str(start_time).strip() or not end_time or not str(end_time).strip():
+            raise ValueError("Start and end timestamps must not be empty")
+        parsed_start = pd.to_datetime(start_time, utc=True)
+        parsed_end = pd.to_datetime(end_time, utc=True)
+        if pd.isna(parsed_start) or pd.isna(parsed_end):
+            raise ValueError("Invalid start or end timestamp")
+        start_dt = parsed_start.to_pydatetime()
+        end_dt = parsed_end.to_pydatetime()
         if start_dt > end_dt:
             raise ValueError("Start time must not exceed end time")
         if any((dt.minute != 30 or dt.second or dt.microsecond) for dt in (start_dt, end_dt)):

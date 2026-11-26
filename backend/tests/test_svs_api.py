@@ -10,23 +10,25 @@ client = TestClient(app)
 
 
 def test_get_air_quality_dataset():
-    """Verify SVS 5533 air quality dataset conforms to schema and has verified NASA provenance."""
+    """Verify air quality dataset conforms to schema and prefers verified offline GEOS-CF v2 when present."""
     response = client.get("/api/v1/observations/air-quality")
     assert response.status_code == 200
     data = response.json()
 
-    assert data["id"] == "nasa-svs5533-geos-cf-2024"
-    assert "NASA SVS 5533" in data["title"]
+    assert data["id"] in {"geos-cf-v2-aqc", "nasa-svs5533-geos-cf-2024"}
     assert data["variable"] == "Particulate Matter (PM2.5)"
     assert data["unit"] == "µg/m³"
-    assert data["isMock"] is True
+    if data["id"] == "geos-cf-v2-aqc":
+        assert data["isMock"] is False
+    else:
+        assert data["isMock"] is True
     assert len(data["observations"]) >= 8
 
     # Check first observation schema structure
     first_obs = data["observations"][0]
     assert "timestamp" in first_obs
     assert "imageUrl" in first_obs
-    assert "wvs.earthdata.nasa.gov" in first_obs["imageUrl"]
+    assert first_obs["imageUrl"].startswith("/images/geos-cf/") or "wvs.earthdata.nasa.gov" in first_obs["imageUrl"]
     assert first_obs["value"] > 0
     assert "coordinates" in first_obs
     assert first_obs["coordinates"]["lat"] is not None

@@ -21,7 +21,7 @@ from ..providers.geos_cf import GEOSCFProvider
 from ..repositories.dataset_repository import DatasetRepository
 from ..repositories.observation_repository import ObservationRepository
 from ..utils.logger import logger
-from ..utils.storage import get_portable_storage_path
+from ..utils.storage import get_portable_storage_path, resolve_asset_path
 from .jukebox_helpers import (
     SUPPORTED_TEMPORAL_INTERVALS,
     build_normalization_meta,
@@ -72,8 +72,14 @@ class TemporalQueryService:
 
         # Parse time range
         try:
-            start_dt = pd.to_datetime(start_time_str, utc=True).to_pydatetime()
-            end_dt = pd.to_datetime(end_time_str, utc=True).to_pydatetime()
+            if not start_time_str or not str(start_time_str).strip() or not end_time_str or not str(end_time_str).strip():
+                raise ValueError("Empty start or end timestamp")
+            parsed_start = pd.to_datetime(start_time_str, utc=True)
+            parsed_end = pd.to_datetime(end_time_str, utc=True)
+            if pd.isna(parsed_start) or pd.isna(parsed_end):
+                raise ValueError("NaT timestamp")
+            start_dt = parsed_start.to_pydatetime()
+            end_dt = parsed_end.to_pydatetime()
         except Exception:
             raise HTTPException(status_code=422, detail="Invalid start or end timestamp. Must be ISO 8601 UTC.")
 
@@ -124,7 +130,7 @@ class TemporalQueryService:
                 end_time=end_dt,
                 tolerance_deg=0.6,
             ).items()
-            if s.value is not None
+            if s.value is not None or s.quality_status == "missing"
         }
 
         expected_iso_list = [h_dt.to_pydatetime().strftime("%Y-%m-%dT%H:%M:%SZ") for h_dt in expected_hours]
@@ -138,8 +144,12 @@ class TemporalQueryService:
                 iso_check = py_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                 if iso_check not in db_samples_by_time:
                     expected_fn = self.provider.format_granule_filename(py_dt)
-                    local_file = settings.DATA_STORAGE_ROOT / expected_fn
-                    if local_file.exists():
+                    local_file = resolve_asset_path(None, expected_fn)
+                    if local_file is None:
+                        cand = self.provider.raw_storage_dir / expected_fn
+                        if cand.exists():
+                            local_file = cand
+                    if local_file is not None and local_file.exists():
                         files_by_dt[py_dt] = local_file
 
         # Ensure DatasetSource only if we have local/remote misses to persist
@@ -210,7 +220,13 @@ class TemporalQueryService:
                     )
 
                 with NetCDFProcessor.open_dataset(file_path) as ds:
-                    pt_dict = NetCDFProcessor.extract_point_value(ds, variable, lat, lon, timestamp=py_dt)
+                    try:
+                        pt_dict = NetCDFProcessor.extract_point_value(ds, variable, lat, lon, timestamp=py_dt)
+                    except KeyError as ke:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Variable '{variable}' is not available in granule for '{iso_time}': {ke}",
+                        ) from ke
                     val = pt_dict["value"]
                     raw_unit = pt_dict["unit"] or var_info["unit"]
                     norm_val, disp_val, disp_unit = normalize_and_convert(
@@ -232,6 +248,7 @@ class TemporalQueryService:
                             quality_status=pt_dict["quality"],
                         )
                     except Exception as e:
+                        db.rollback()
                         logger.warning(f"Could not persist temporal sample to DB: {e}")
 
                     points.append(
@@ -293,6 +310,7 @@ class TemporalQueryService:
                         quality_status=opendap_pt["quality"],
                     )
                 except Exception as e:
+                    db.rollback()
                     logger.warning(f"Could not persist OPeNDAP temporal sample to DB: {e}")
 
                 points.append(

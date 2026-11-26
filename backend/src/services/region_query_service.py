@@ -21,6 +21,7 @@ from ..processors.observation_normalizer import ObservationNormalizer
 from ..providers.geos_cf import GEOSCFProvider
 from ..repositories.dataset_repository import DatasetRepository
 from ..utils.logger import logger
+from ..utils.storage import resolve_asset_path
 from .jukebox_helpers import (
     build_normalization_meta,
     build_provenance_meta,
@@ -46,7 +47,11 @@ class RegionQueryService:
         var_info = validate_dataset_and_variable(self.provider, request.datasetId, request.variable)
 
         try:
+            if not request.timestamp or not str(request.timestamp).strip():
+                raise ValueError("Empty timestamp")
             req_dt = pd.to_datetime(request.timestamp, utc=True)
+            if pd.isna(req_dt):
+                raise ValueError("NaT timestamp")
             iso_time = req_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         except Exception:
             raise HTTPException(status_code=422, detail=f"Invalid ISO 8601 timestamp: '{request.timestamp}'")
@@ -110,13 +115,14 @@ class RegionQueryService:
         meta = self.provider.get_source_metadata()
 
         py_dt = req_dt.to_pydatetime()
+        expected_fn = self.provider.format_granule_filename(py_dt)
         asset = DatasetRepository.get_asset_by_time(db, request.datasetId, py_dt)
-        file_path: Optional[Path] = None
-        if asset:
-            file_path = asset.resolve_path()
-
+        file_path: Optional[Path] = resolve_asset_path(
+            asset.storage_path if asset else None,
+            asset.original_filename if asset else expected_fn,
+        )
         if file_path is None:
-            candidate = settings.DATA_STORAGE_ROOT / self.provider.format_granule_filename(py_dt)
+            candidate = self.provider.raw_storage_dir / expected_fn
             if candidate.exists():
                 file_path = candidate
 
@@ -129,13 +135,21 @@ class RegionQueryService:
                 ),
             )
 
-        raw_summary = self._summarize_file(
-            file_path=file_path,
-            request=request,
-            bbox=bbox,
-            polygon_rings=polygon_rings,
-            target_dt=py_dt,
-        )
+        try:
+            raw_summary = self._summarize_file(
+                file_path=file_path,
+                request=request,
+                bbox=bbox,
+                polygon_rings=polygon_rings,
+                target_dt=py_dt,
+            )
+        except KeyError as ke:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Variable '{request.variable}' is not available in granule for '{iso_time}': {ke}",
+            ) from ke
+        except ValueError as ve:
+            raise HTTPException(status_code=422, detail=str(ve)) from ve
 
         raw_unit = raw_summary.get("raw_unit") or var_info["unit"]
         norm_min, disp_min, _ = normalize_and_convert(
@@ -290,13 +304,16 @@ class RegionQueryService:
             if asset_path is None:
                 continue
 
-            slot_summary = self._summarize_file(
-                file_path=asset_path,
-                request=request,
-                bbox=bbox,
-                polygon_rings=polygon_rings,
-                target_dt=asset_dt,
-            )
+            try:
+                slot_summary = self._summarize_file(
+                    file_path=asset_path,
+                    request=request,
+                    bbox=bbox,
+                    polygon_rings=polygon_rings,
+                    target_dt=asset_dt,
+                )
+            except (KeyError, ValueError):
+                continue
             slot_raw_unit = slot_summary.get("raw_unit") or fallback_raw_unit
             _, slot_disp_mean, _ = normalize_and_convert(
                 request.variable, slot_summary["mean"], request.normalizationMethod, slot_raw_unit

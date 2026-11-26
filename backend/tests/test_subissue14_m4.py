@@ -176,12 +176,18 @@ def test_temporal_jukebox_db_first_nearest_grid_and_log_scale(tmp_path: Path):
 
         # Cleanup synthetic test DB asset/samples
         import uuid
+        try:
+            from backend.src.core.config import settings
+        except ImportError:
+            from src.core.config import settings
 
         asset_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"geos-cf-v2-aqc:{sample_nc.name}"))
         asset_row = DatasetRepository.get_asset(db, asset_id)
         if asset_row:
             db.delete(asset_row)
             db.commit()
+        copied = settings.DATA_STORAGE_ROOT / sample_nc.name
+        copied.unlink(missing_ok=True)
 
 
 def test_offline_svs5533_flat_map_png_render_and_catalogs(tmp_path: Path):

@@ -40,11 +40,14 @@ if db_url.startswith("sqlite:///"):
 connect_args = {}
 if "sqlite" in db_url:
     connect_args["check_same_thread"] = False
+elif db_url.startswith("postgresql"):
+    connect_args["connect_timeout"] = 10
 
 engine = create_engine(
     db_url,
     connect_args=connect_args,
     pool_pre_ping=True,
+    pool_recycle=300,
     echo=False,
 )
 
@@ -90,7 +93,10 @@ def init_db(bootstrap_raw: bool = True) -> None:
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding database session per request."""
     if not _db_initialized:
-        init_db()
+        try:
+            init_db(bootstrap_raw=False)
+        except Exception as e:
+            logger.warning(f"Lazy database initialization skipped: {e}")
     db = SessionLocal()
     try:
         yield db

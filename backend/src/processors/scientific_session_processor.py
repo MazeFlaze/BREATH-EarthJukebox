@@ -150,7 +150,7 @@ def _derivatives(frames: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     temporal = frames.get("featureDomain") == "temporal"
     degrees = 360 if frames["axis"] == "horizontal" else 180
     positions = frames.get("coordinates") if temporal else frames["stepPositions"].astype(np.float64) * degrees
-    boundaries = set(frames.get("segmentStarts", []))
+    boundaries = {int(b) for b in frames.get("segmentStarts", [])}
     for step in range(frames["steps"]):
         for lane in range(frames["lanes"]):
             value = float(mean[step, lane])
@@ -196,7 +196,7 @@ def context_plan(frames: dict[str, Any], duration: int) -> dict[str, Any]:
     windows, start = [], 0
     step_windows = np.zeros(steps, dtype="<i4")
     while start < steps:
-        end = min([steps, start + window_steps] + [b for b in frames.get("segmentStarts", []) if start < b < start + window_steps])
+        end = min([steps, start + window_steps] + [int(b) for b in frames.get("segmentStarts", []) if start < int(b) < start + window_steps])
         voices = []
         for lane in range(lanes):
             valid = np.isfinite(frames["mean"][start:end, lane])

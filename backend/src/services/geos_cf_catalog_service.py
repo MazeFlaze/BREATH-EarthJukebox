@@ -60,7 +60,7 @@ def inventory(roots: list[Path], reference: NotebookDemoContract | None = None) 
                 record.reason = str(exc)
             entries.append(record)
         # Retain evidence of evicted/missing files without offering their data for playback.
-        for sidecar in sorted(root.rglob("*.nc4.source.json")):
+        for sidecar in sorted(root.rglob("*.nc*.source.json")):
             raw = sidecar.with_name(sidecar.name.removesuffix(".source.json"))
             if raw.exists() or ".validation" in sidecar.parts:
                 continue
@@ -199,6 +199,8 @@ def export_catalog(
         destination = output / record.id
         prefix = f"/data/{output.name}/{record.id}"
         if scientific_only:
+            if (destination / "snapshot.json").exists():
+                record.snapshot_url = f"{prefix}/snapshot.json"
             record.detail_url = _export_scientific_detail(accepted[record.id], record, destination, prefix)
             continue
         snapshot_path = destination / "snapshot.json"

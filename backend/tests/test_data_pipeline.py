@@ -278,6 +278,6 @@ def test_direct_route_handlers_health_locations_and_availability(tmp_path: Path)
         assert len(locs) >= 6
         assert any(loc.id == "hanoi" for loc in locs)
 
-        avail = get_dataset_availability(dataset_id="geos-cf-v2-aqc", db=db)
+        avail = get_dataset_availability(dataset_id="geos-cf-v2-aqc")
         assert avail.datasetId == "geos-cf-v2-aqc"
         assert isinstance(avail.availableTimes, list)

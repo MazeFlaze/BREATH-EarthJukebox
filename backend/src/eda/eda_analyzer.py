@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -103,12 +104,62 @@ def _audit_variables(
         valid_native = clean_arr[~np.isnan(clean_arr)]
         valid_disp = valid_native * factor
 
+        norm_cfg = ObservationNormalizer.get_config(var)
+        lin_min = norm_cfg.min if norm_cfg is not None else 0.0
+        lin_max = norm_cfg.max if norm_cfg is not None else 1.0
+        raw_finite = raw_arr[~np.isnan(raw_arr) & ~np.isinf(raw_arr)]
+
+        if valid_native.size == 0:
+            p_map_disp = {f"p{k:02d}": None for k in pct_keys}
+            p_map_native = {f"p{k:02d}": None for k in pct_keys}
+            score_samples[var] = (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+            var_metrics[var] = {
+                "native_unit": meta["native_unit"],
+                "display_unit": meta["display_unit"],
+                "conversion_factor": factor,
+                "total_cells": total_n,
+                "valid_count": 0,
+                "fill_value_count": fill_n,
+                "nan_inf_count": nan_n,
+                "missing_total_count": missing_n,
+                "missing_pct": round(missing_n / total_n * 100.0, 4) if total_n else 0.0,
+                "raw_uncleaned_max": float(np.max(raw_finite)) if raw_finite.size else None,
+                "native_stats": {"min": None, **p_map_native, "mean": None, "std": None, "max": None},
+                "display_stats": {
+                    "min": None,
+                    **p_map_disp,
+                    "mean": None,
+                    "std": None,
+                    "max": None,
+                    "skewness": None,
+                    "excess_kurtosis": None,
+                },
+                "normalization_audit": {
+                    "linear_bounds": {"min": lin_min, "max": lin_max},
+                    "linear_pct_in_bottom_15pct": 0.0,
+                    "linear_mean_score": 0.0,
+                    "linear_p05_to_p95_span": 0.0,
+                    "log1p_p01_anchor_display": 0.0,
+                    "log1p_p99_anchor_display": 0.0,
+                    "log1p_pct_in_bottom_15pct": 0.0,
+                    "log1p_mean_score": 0.0,
+                    "log1p_p05_to_p95_span": 0.0,
+                },
+            }
+            continue
+
         percentiles_disp = np.percentile(valid_disp, pct_keys)
         p_map_disp = {f"p{k:02d}": float(val) for k, val in zip(pct_keys, percentiles_disp)}
         p_map_native = {k: float(v / factor) for k, v in p_map_disp.items()}
 
-        var_skew = float(stats.skew(valid_disp, bias=False))
-        var_kurt = float(stats.kurtosis(valid_disp, bias=False))
+        if valid_disp.size >= 3 and float(np.ptp(valid_disp)) > 1.0e-12:
+            raw_skew = float(stats.skew(valid_disp, bias=False))
+            raw_kurt = float(stats.kurtosis(valid_disp, bias=False))
+            var_skew = round(raw_skew, 4) if math.isfinite(raw_skew) else None
+            var_kurt = round(raw_kurt, 4) if math.isfinite(raw_kurt) else None
+        else:
+            var_skew = None
+            var_kurt = None
 
         lin_scores = _compute_linear_scores(var, valid_native)
         log_scores = _compute_log1p_scores(valid_disp, p_map_disp["p01"], p_map_disp["p99"])
@@ -119,11 +170,6 @@ def _audit_variables(
         else:
             score_samples[var] = (lin_scores, log_scores)
 
-        norm_cfg = ObservationNormalizer.get_config(var)
-        lin_min = norm_cfg.min if norm_cfg is not None else 0.0
-        lin_max = norm_cfg.max if norm_cfg is not None else 1.0
-
-        raw_finite = raw_arr[~np.isnan(raw_arr) & ~np.isinf(raw_arr)]
         var_metrics[var] = {
             "native_unit": meta["native_unit"],
             "display_unit": meta["display_unit"],
@@ -148,8 +194,8 @@ def _audit_variables(
                 "mean": float(np.mean(valid_disp)),
                 "std": float(np.std(valid_disp)),
                 "max": float(np.max(valid_disp)),
-                "skewness": round(var_skew, 4),
-                "excess_kurtosis": round(var_kurt, 4),
+                "skewness": var_skew,
+                "excess_kurtosis": var_kurt,
             },
             "normalization_audit": {
                 "linear_bounds": {"min": lin_min, "max": lin_max},

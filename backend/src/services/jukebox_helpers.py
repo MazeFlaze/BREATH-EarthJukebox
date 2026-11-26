@@ -83,6 +83,7 @@ def build_provenance_meta(provider: GEOSCFProvider) -> ProvenanceMeta:
     meta = provider.get_source_metadata()
     return ProvenanceMeta(
         provider=meta["provider"],
+        sourceName=f"{meta['provider']} GEOS-CF {meta['productVersion']}",
         sourceUrl=meta["sourceUrl"],
         productVersion=meta["productVersion"],
         spatialResolution=meta.get("spatialResolution"),

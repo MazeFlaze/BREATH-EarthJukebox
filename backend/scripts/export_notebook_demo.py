@@ -6,13 +6,27 @@ Run from repo root: python -m backend.scripts.export_notebook_demo --help
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 
-from backend.src.api.schemas.notebook_demo_schema import NotebookDemoContract
-from backend.src.processors.notebook_demo_processor import NotebookDemoProcessor
-from backend.src.processors.notebook_demo_maps import render_maps
-from backend.src.services.ingestion_service import IngestionService
+script_dir = Path(__file__).resolve().parent
+backend_dir = script_dir.parent
+project_root = backend_dir.parent
+for p in (str(project_root), str(backend_dir)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+try:
+    from backend.src.api.schemas.notebook_demo_schema import NotebookDemoContract
+    from backend.src.processors.notebook_demo_processor import NotebookDemoProcessor
+    from backend.src.processors.notebook_demo_maps import render_maps
+    from backend.src.services.ingestion_service import IngestionService
+except ImportError:
+    from src.api.schemas.notebook_demo_schema import NotebookDemoContract
+    from src.processors.notebook_demo_processor import NotebookDemoProcessor
+    from src.processors.notebook_demo_maps import render_maps
+    from src.services.ingestion_service import IngestionService
 
 
 def compare_reference(contract: NotebookDemoContract, reference_path: Path) -> None:
