@@ -226,3 +226,152 @@ export async function fetchBackendTemporalSeries(
   }
   return payload;
 }
+
+export type DatasetSyncState =
+  | "idle"
+  | "probing"
+  | "downloading"
+  | "indexing"
+  | "completed"
+  | "error";
+
+export interface DatasetSyncRequest {
+  latestHours?: number;
+  stepHours?: number;
+  scientificOnly?: boolean;
+  background?: boolean;
+}
+
+export interface DatasetSyncStatus {
+  datasetId?: string;
+  state: DatasetSyncState;
+  progressCompleted: number;
+  progressTotal: number;
+  latestTimestampUtc: string | null;
+  availableTimes: string[];
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  ingestedCount?: number;
+  skippedCount?: number;
+}
+
+export interface BackendDatasetMeta {
+  id: string;
+  title: string;
+  provider: string;
+  description?: string;
+  sourceUrl?: string;
+}
+
+export interface BackendVariableMeta {
+  id: string;
+  name: string;
+  nativeUnit: string;
+  displayUnit: string;
+  description?: string;
+}
+
+export interface SpatialJukeboxRequest {
+  datasetId?: string;
+  timestamp: string;
+  variable: string;
+  locations: Array<{ id?: string; name?: string; lat: number; lon: number }>;
+  normalizationMethod?: "fixed_reference_range" | "log_scale" | "quantile_linear" | "calibrated";
+}
+
+async function postJsonWithTimeout<T>(
+  url: string,
+  body: unknown,
+  timeoutMs: number
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const controller = new AbortController();
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body ?? {}),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function triggerDatasetSync(
+  datasetId: string = "geos-cf-v2-aqc",
+  options: DatasetSyncRequest = {},
+  timeoutMs: number = 15000
+): Promise<DatasetSyncStatus | null> {
+  return postJsonWithTimeout<DatasetSyncStatus>(
+    resolveBackendRequestUrl(`/api/v1/datasets/${encodeURIComponent(datasetId)}/sync`),
+    {
+      latestHours: options.latestHours ?? 8,
+      stepHours: options.stepHours ?? 3,
+      scientificOnly: options.scientificOnly ?? false,
+      background: options.background ?? true,
+    },
+    timeoutMs
+  );
+}
+
+export async function fetchDatasetSyncStatus(
+  datasetId: string = "geos-cf-v2-aqc",
+  timeoutMs: number = 3500
+): Promise<DatasetSyncStatus | null> {
+  return fetchJsonWithTimeout<DatasetSyncStatus>(
+    resolveBackendRequestUrl(`/api/v1/datasets/${encodeURIComponent(datasetId)}/sync/status`),
+    timeoutMs
+  );
+}
+
+export async function fetchDatasets(
+  timeoutMs: number = 3000
+): Promise<BackendDatasetMeta[] | null> {
+  const payload = await fetchJsonWithTimeout<BackendDatasetMeta[]>(
+    resolveBackendRequestUrl("/api/v1/datasets"),
+    timeoutMs
+  );
+  return Array.isArray(payload) ? payload : null;
+}
+
+export async function fetchDatasetVariables(
+  datasetId: string = "geos-cf-v2-aqc",
+  timeoutMs: number = 3000
+): Promise<BackendVariableMeta[] | null> {
+  const payload = await fetchJsonWithTimeout<BackendVariableMeta[]>(
+    resolveBackendRequestUrl(`/api/v1/datasets/${encodeURIComponent(datasetId)}/variables`),
+    timeoutMs
+  );
+  return Array.isArray(payload) ? payload : null;
+}
+
+export async function fetchSpatialJukebox(
+  payload: SpatialJukeboxRequest,
+  timeoutMs: number = 4500
+): Promise<BackendTemporalResponse | null> {
+  const result = await postJsonWithTimeout<BackendTemporalResponse>(
+    resolveBackendRequestUrl("/api/v1/jukebox/spatial"),
+    {
+      datasetId: payload.datasetId ?? "geos-cf-v2-aqc",
+      timestamp: payload.timestamp,
+      variable: payload.variable,
+      locations: payload.locations,
+      normalizationMethod: payload.normalizationMethod ?? "log_scale",
+    },
+    timeoutMs
+  );
+  if (!result || !Array.isArray(result.points)) {
+    return null;
+  }
+  return result;
+}

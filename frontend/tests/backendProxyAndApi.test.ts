@@ -6,8 +6,13 @@ import {
   fetchBackendLocations,
   fetchBackendTemporalSeries,
   fetchDatasetAvailability,
+  fetchDatasets,
+  fetchDatasetSyncStatus,
+  fetchDatasetVariables,
+  fetchSpatialJukebox,
   resolveBackendRequestUrl,
   resolveProxyBackendBase,
+  triggerDatasetSync,
 } from "../src/services/backendApi";
 import {
   resetBackendCircuitBreaker,
@@ -254,6 +259,130 @@ describe("Frontend Runtime Proxy & Fullstack API Wiring Tests", () => {
         end: "2026-11-12T21:30:00Z",
       });
       assert.equal(errTemporal, null);
+    });
+
+    it("prevents DataService.getDataset from downgrading verified offline dataset (isMock: false) with synthetic remote mock (isMock: true)", async () => {
+      (globalThis as { window?: unknown }).window = {};
+      dataService.resetBackendCheck();
+      const verifiedInitial = await dataService.getDataset();
+      assert.equal(verifiedInitial.isMock, false);
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            id: "nasa-svs5533-geos-cf-2024",
+            title: "Mock Prototype",
+            source: "Synthetic",
+            sourceUrl: "https://example.com",
+            variable: "PM2.5",
+            unit: "µg/m³",
+            description: "Synthetic mock",
+            observations: [{ id: "mock-1", timestamp: "2024-01-01T00:00:00Z", value: 10, unit: "µg/m³", variable: "PM2.5", imageUrl: "/x.png", description: "mock", isMock: true }],
+            isMock: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+
+      dataService.resetBackendCheck();
+      const afterMockRemote = await dataService.getDataset();
+      assert.equal(afterMockRemote.isMock, false);
+      assert.equal(afterMockRemote.id, verifiedInitial.id);
+      assert.notEqual(afterMockRemote.id, "nasa-svs5533-geos-cf-2024");
+    });
+
+    it("wires NASA Auto-Sync endpoints (triggerDatasetSync, fetchDatasetSyncStatus) and dataset/spatial endpoints", async () => {
+      delete process.env.NEXT_PUBLIC_BACKEND_URL;
+      delete process.env.NEXT_PUBLIC_API_URL;
+      (globalThis as { window?: unknown }).window = {};
+
+      const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method, body });
+
+        if (url.endsWith("/sync") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              datasetId: "geos-cf-v2-aqc",
+              state: "probing",
+              progressCompleted: 0,
+              progressTotal: 8,
+              latestTimestampUtc: "2026-11-14T08:30:00Z",
+              availableTimes: ["2026-11-14T08:30:00Z"],
+              lastSyncedAt: null,
+              lastError: null,
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.endsWith("/sync/status")) {
+          return new Response(
+            JSON.stringify({
+              datasetId: "geos-cf-v2-aqc",
+              state: "completed",
+              progressCompleted: 8,
+              progressTotal: 8,
+              latestTimestampUtc: "2026-11-14T08:30:00Z",
+              availableTimes: ["2026-11-14T05:30:00Z", "2026-11-14T08:30:00Z"],
+              lastSyncedAt: "2026-11-16T00:00:00Z",
+              lastError: null,
+              ingestedCount: 2,
+              skippedCount: 6,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "/api/v1/datasets") {
+          return new Response(
+            JSON.stringify([{ id: "geos-cf-v2-aqc", title: "NASA GEOS-CF v2", provider: "NASA GMAO" }]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.endsWith("/variables")) {
+          return new Response(
+            JSON.stringify([{ id: "NO2", name: "Nitrogen Dioxide", nativeUnit: "mol mol-1", displayUnit: "ppbv" }]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            mode: "spatial",
+            datasetId: "geos-cf-v2-aqc",
+            variable: "PM25_RH35",
+            unit: "ug m-3",
+            displayUnit: "µg/m³",
+            dataType: "model_analysis",
+            isMock: false,
+            points: [{ order: 0, locationId: "hanoi", timestamp: "2026-11-14T08:30:00Z", value: 42, normalizedValue: 0.5, displayValue: 42, quality: "valid" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const triggered = await triggerDatasetSync("geos-cf-v2-aqc", { latestHours: 8, stepHours: 3 });
+      assert.equal(triggered?.state, "probing");
+      assert.equal(calls[0]?.url, "/api/v1/datasets/geos-cf-v2-aqc/sync");
+      assert.equal(calls[0]?.method, "POST");
+
+      const status = await fetchDatasetSyncStatus("geos-cf-v2-aqc");
+      assert.equal(status?.state, "completed");
+      assert.equal(status?.latestTimestampUtc, "2026-11-14T08:30:00Z");
+
+      const datasets = await fetchDatasets();
+      assert.equal(datasets?.[0]?.id, "geos-cf-v2-aqc");
+
+      const vars = await fetchDatasetVariables("geos-cf-v2-aqc");
+      assert.equal(vars?.[0]?.displayUnit, "ppbv");
+
+      const spatial = await fetchSpatialJukebox({
+        timestamp: "2026-11-14T08:30:00Z",
+        variable: "PM25_RH35",
+        locations: [{ id: "hanoi", name: "Hanoi", lat: 21.03, lon: 105.85 }],
+      });
+      assert.equal(spatial?.mode, "spatial");
+      assert.equal(spatial?.points[0]?.displayValue, 42);
     });
   });
 });

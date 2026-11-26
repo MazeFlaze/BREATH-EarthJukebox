@@ -15,11 +15,13 @@ import {
   Menu,
   Pause,
   Play,
+  RefreshCw,
   Search,
   Volume2,
   X,
 } from "lucide-react";
 import { dataSourceUrl, formatUtc, getLayerDefinition, layers, presetSelections, timeSlots } from "@/lib/breatheData";
+import { useBreathe } from "@/context/BreatheContext";
 import type { BasemapMode, GeographicSelection, LayerKey } from "@/types/breathe";
 import { AirflowLogo } from "@/components/landing/AirflowLogo";
 
@@ -298,23 +300,89 @@ export function DataBadge({
   );
 }
 
+export function NasaLiveSyncControl({ compact = false }: { compact?: boolean }) {
+  const { nasaSyncStatus, isSyncingNasa, syncNasaData, availableTimestamps } = useBreathe();
+
+  const statusText = useMemo(() => {
+    if (isSyncingNasa || (nasaSyncStatus && ["probing", "downloading", "indexing"].includes(nasaSyncStatus.state))) {
+      const state = nasaSyncStatus?.state ?? "probing";
+      const done = nasaSyncStatus?.progressCompleted ?? 0;
+      const total = nasaSyncStatus?.progressTotal ?? 0;
+      if (state === "probing") return "Probing NASA NCCS…";
+      if (state === "downloading") {
+        return total > 0 ? `Downloading (${done}/${total})…` : "Downloading granules…";
+      }
+      if (state === "indexing") return "Indexing NetCDF…";
+      return "Syncing NASA…";
+    }
+    if (nasaSyncStatus?.state === "error") {
+      return "Sync retry available";
+    }
+    const latest =
+      nasaSyncStatus?.latestTimestampUtc ??
+      availableTimestamps[availableTimestamps.length - 1] ??
+      null;
+    if (nasaSyncStatus?.state === "completed" && latest) {
+      return `Synced · ${formatUtc(latest)}`;
+    }
+    return "Sync NASA Live";
+  }, [isSyncingNasa, nasaSyncStatus, availableTimestamps]);
+
+  const titleText = useMemo(() => {
+    if (nasaSyncStatus?.lastError) {
+      return `Last sync notice: ${nasaSyncStatus.lastError}. Click to retry NASA GEOS-CF v2 live sync.`;
+    }
+    if (nasaSyncStatus?.latestTimestampUtc) {
+      return `Latest verified NASA GEOS-CF v2 granule: ${formatUtc(nasaSyncStatus.latestTimestampUtc)}. Click to check for newer granules.`;
+    }
+    return "Probe NASA NCCS DataShare for the latest verified GEOS-CF v2 granules and refresh timeline";
+  }, [nasaSyncStatus]);
+
+  return (
+    <button
+      type="button"
+      className={compact ? "b-inline-tool" : "b-button b-button-secondary"}
+      onClick={() => void syncNasaData()}
+      disabled={isSyncingNasa}
+      aria-busy={isSyncingNasa}
+      aria-label="Sync NASA Live atmospheric granules"
+      title={titleText}
+      style={
+        compact
+          ? { display: "inline-flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }
+          : { minHeight: 36, padding: "6px 13px", fontSize: 12, gap: 7 }
+      }
+    >
+      <RefreshCw
+        size={13}
+        aria-hidden="true"
+        style={isSyncingNasa ? { animation: "spin 1.1s linear infinite" } : undefined}
+      />
+      <span className="b-tabular">{statusText}</span>
+    </button>
+  );
+}
+
 export function Timeline({
   timeIndex,
   onChange,
   playing = false,
   onTogglePlay,
+  timestamps,
 }: {
   timeIndex: number;
   onChange: (index: number) => void;
   playing?: boolean;
   onTogglePlay?: () => void;
+  timestamps?: readonly string[];
 }) {
-  const safeIndex = Math.max(0, Math.min(timeSlots.length - 1, timeIndex));
-  const currentTs = timeSlots[safeIndex] ?? timeSlots[0];
+  const slots = timestamps && timestamps.length > 0 ? timestamps : timeSlots;
+  const safeIndex = Math.max(0, Math.min(slots.length - 1, timeIndex));
+  const currentTs = slots[safeIndex] ?? slots[0] ?? timeSlots[0];
   const formatted = formatUtc(currentTs);
 
   const stepBy = (delta: number) => {
-    onChange((safeIndex + delta + timeSlots.length) % timeSlots.length);
+    onChange((safeIndex + delta + slots.length) % slots.length);
   };
 
   return (
@@ -346,7 +414,7 @@ export function Timeline({
 
       <div className="b-timeline-track" role="radiogroup" aria-label="Select UTC observation slot">
         <div className="b-timeline-rule" aria-hidden="true" />
-        {timeSlots.map((ts, idx) => (
+        {slots.map((ts, idx) => (
           <button
             key={ts}
             type="button"

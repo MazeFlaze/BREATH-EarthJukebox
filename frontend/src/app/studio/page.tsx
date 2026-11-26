@@ -34,6 +34,7 @@ import {
   CustomSelect,
   DataBadge,
   Legend,
+  NasaLiveSyncControl,
   SiteFooter,
   TerritorySelect,
   Timeline,
@@ -82,6 +83,7 @@ export default function StudioPage() {
     mapping,
     regionStats,
     backendStatus,
+    availableTimestamps,
     refreshBackendConnection,
     setActiveLayer,
     getLayerRestriction,
@@ -109,19 +111,20 @@ export default function StudioPage() {
   const pm25Restriction = getLayerRestriction("PM25_RH35");
   const compositionSpec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
   const fittedZoom = useMemo(() => zoomForBounds(selection.bounds), [selection.bounds]);
+  const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
-    prefetchOverlayFrame(activeLayer, (timeIndex + 1) % timeSlots.length);
-  }, [timelinePlaying, activeLayer, timeIndex, scientific.enabled]);
+    prefetchOverlayFrame(activeLayer, (timeIndex + 1) % activeTimeSlots.length);
+  }, [timelinePlaying, activeLayer, timeIndex, scientific.enabled, activeTimeSlots.length]);
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
     const id = window.setInterval(() => {
-      setTimeIndex((prev) => (prev + 1) % timeSlots.length);
+      setTimeIndex((prev) => (prev + 1) % activeTimeSlots.length);
     }, 1500);
     return () => window.clearInterval(id);
-  }, [timelinePlaying, setTimeIndex, scientific.enabled]);
+  }, [timelinePlaying, setTimeIndex, scientific.enabled, activeTimeSlots.length]);
 
   const handlePolygonChange = useCallback(
     (pts: GeoPoint[]) => setPolygon(pts, "Edited Studio region", "custom"),
@@ -130,8 +133,8 @@ export default function StudioPage() {
 
   const handleStepSlot = useCallback(
     (delta: number) =>
-      setTimeIndex((prev) => (prev + delta + timeSlots.length) % timeSlots.length),
-    [setTimeIndex]
+      setTimeIndex((prev) => (prev + delta + activeTimeSlots.length) % activeTimeSlots.length),
+    [setTimeIndex, activeTimeSlots.length]
   );
 
   useEffect(() => {
@@ -179,6 +182,11 @@ export default function StudioPage() {
       t: String(timeIndex),
       tempo: String(mapping.tempo),
       key: mapping.musicalKey,
+      waveform: mapping.waveform,
+      density: String(Number(mapping.density.toFixed(2))),
+      brightness: String(Number(mapping.brightness.toFixed(2))),
+      pitch: String(Number(mapping.pitchSensitivity.toFixed(2))),
+      spread: String(Number(mapping.spatialSpread.toFixed(2))),
     });
     const url = `${window.location.origin}/studio?${params.toString()}`;
     try {
@@ -271,6 +279,7 @@ export default function StudioPage() {
                     : regionStats.sourceLabel
                 }
               />
+              <NasaLiveSyncControl compact />
               {backendStatus === "offline" && (
                 <button
                   type="button"
@@ -376,6 +385,7 @@ export default function StudioPage() {
             onChange={setTimeIndex}
             playing={timelinePlaying}
             onTogglePlay={() => setTimelinePlaying((v) => !v)}
+            timestamps={activeTimeSlots}
           />
         </section>
 

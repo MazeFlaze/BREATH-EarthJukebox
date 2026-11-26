@@ -39,10 +39,14 @@ import {
   checkBackendHealth,
   fetchBackendLocations,
   fetchDatasetAvailability,
+  fetchDatasetSyncStatus,
+  triggerDatasetSync,
   type BackendConnectionState,
+  type DatasetSyncStatus,
 } from "@/services/backendApi";
 import { dataService } from "@/services/dataService";
 import { sonificationService } from "@/services/sonificationService";
+import type { OscillatorWaveform } from "@/types/audio";
 import type {
   AudioCompositionSpec,
   BasemapMode,
@@ -140,7 +144,10 @@ interface BreatheContextValue {
   regionSeries: number[];
   backendStatus: BackendConnectionState;
   availableTimestamps: string[];
+  nasaSyncStatus: DatasetSyncStatus | null;
+  isSyncingNasa: boolean;
   refreshBackendConnection: () => Promise<void>;
+  syncNasaData: () => Promise<void>;
   savedWorks: GalleryWork[];
   bookmarkedIds: string[];
   canUndoPolygon: boolean;
@@ -183,10 +190,15 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   const isMapWorkspace =
     Boolean(pathname?.startsWith("/explore")) || Boolean(pathname?.startsWith("/studio"));
 
-  const [selectionHistory, setSelectionHistory] = useState<GeographicSelection[]>([
-    DEFAULT_SELECTION,
-  ]);
-  const [historyIndex, setHistoryIndex] = useState(0);
+  const [historyState, setHistoryState] = useState<{
+    items: GeographicSelection[];
+    index: number;
+  }>({
+    items: [DEFAULT_SELECTION],
+    index: 0,
+  });
+  const selectionHistory = historyState.items;
+  const historyIndex = historyState.index;
   const selection = selectionHistory[historyIndex] ?? DEFAULT_SELECTION;
 
   const [activeLayerState, setActiveLayerState] = useState<LayerKey>("PM25_RH35");
@@ -240,27 +252,103 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
 
   const [backendStatus, setBackendStatus] = useState<BackendConnectionState>("checking");
   const [availableTimestamps, setAvailableTimestamps] = useState<string[]>([...timeSlots]);
+  const [nasaSyncStatus, setNasaSyncStatus] = useState<DatasetSyncStatus | null>(null);
+  const [isSyncingNasa, setIsSyncingNasa] = useState(false);
+  const [syncEpoch, setSyncEpoch] = useState(0);
+
+  const applyBackendTimes = useCallback((times?: string[] | null) => {
+    if (!Array.isArray(times) || times.length === 0) return;
+    const sorted = Array.from(new Set(times)).sort();
+    const displaySlots =
+      sorted.length > 8
+        ? Array.from({ length: 8 }, (_, idx) => {
+            const pos = Math.min(
+              sorted.length - 1,
+              Math.round((idx / 7) * (sorted.length - 1))
+            );
+            return sorted[pos];
+          })
+        : sorted;
+    setAvailableTimestamps(displaySlots);
+    setTimeIndex((prev) => Math.max(0, Math.min(displaySlots.length - 1, prev)));
+  }, []);
 
   const refreshBackendConnection = useCallback(async () => {
     setBackendStatus("checking");
     resetBackendCircuitBreaker();
     dataService.resetBackendCheck();
-    const [health, availability] = await Promise.all([
+    const [health, availability, syncStatus] = await Promise.all([
       checkBackendHealth(),
       fetchDatasetAvailability("geos-cf-v2-aqc"),
+      fetchDatasetSyncStatus("geos-cf-v2-aqc"),
       fetchBackendLocations(),
       dataService.getDataset(),
     ]);
+    if (syncStatus) {
+      setNasaSyncStatus(syncStatus);
+    }
     if (health) {
       resetBackendCircuitBreaker();
       setBackendStatus("live");
-      if (availability && availability.availableTimes.length > 0) {
-        setAvailableTimestamps(availability.availableTimes);
+      if (syncStatus && Array.isArray(syncStatus.availableTimes) && syncStatus.availableTimes.length > 0) {
+        applyBackendTimes(syncStatus.availableTimes);
+      } else if (availability && availability.availableTimes.length > 0) {
+        applyBackendTimes(availability.availableTimes);
       }
+      setSyncEpoch((n) => n + 1);
     } else {
       setBackendStatus("offline");
     }
-  }, []);
+  }, [applyBackendTimes]);
+
+  const syncNasaData = useCallback(async () => {
+    if (isSyncingNasa) return;
+    setIsSyncingNasa(true);
+    resetBackendCircuitBreaker();
+    try {
+      const initial = await triggerDatasetSync("geos-cf-v2-aqc", {
+        latestHours: 8,
+        stepHours: 3,
+        scientificOnly: false,
+        background: true,
+      });
+      if (!initial) {
+        setBackendStatus("offline");
+        return;
+      }
+      setBackendStatus("live");
+      setNasaSyncStatus(initial);
+      if (Array.isArray(initial.availableTimes) && initial.availableTimes.length > 0) {
+        applyBackendTimes(initial.availableTimes);
+      }
+
+      let current = initial;
+      let attempts = 0;
+      while (
+        ["probing", "downloading", "indexing"].includes(current.state) &&
+        attempts < 60
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        attempts += 1;
+        const polled = await fetchDatasetSyncStatus("geos-cf-v2-aqc");
+        if (!polled) break;
+        current = polled;
+        setNasaSyncStatus(polled);
+        if (Array.isArray(polled.availableTimes) && polled.availableTimes.length > 0) {
+          applyBackendTimes(polled.availableTimes);
+        }
+      }
+
+      const availability = await fetchDatasetAvailability("geos-cf-v2-aqc");
+      if (availability && availability.availableTimes.length > 0) {
+        applyBackendTimes(availability.availableTimes);
+      }
+      resetBackendCircuitBreaker();
+      setSyncEpoch((n) => n + 1);
+    } finally {
+      setIsSyncingNasa(false);
+    }
+  }, [isSyncingNasa, applyBackendTimes]);
 
   useEffect(() => {
     if (!isMapWorkspace) return;
@@ -268,18 +356,24 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     const cancelIdle = scheduleWhenIdle(() => {
       if (cancelled) return;
       void (async () => {
-        const [health, availability] = await Promise.all([
+        const [health, availability, syncStatus] = await Promise.all([
           checkBackendHealth(),
           fetchDatasetAvailability("geos-cf-v2-aqc"),
+          fetchDatasetSyncStatus("geos-cf-v2-aqc"),
           fetchBackendLocations(),
           dataService.getDataset(),
         ]);
         if (cancelled) return;
+        if (syncStatus) {
+          setNasaSyncStatus(syncStatus);
+        }
         if (health) {
           resetBackendCircuitBreaker();
           setBackendStatus("live");
-          if (availability && availability.availableTimes.length > 0) {
-            setAvailableTimestamps(availability.availableTimes);
+          if (syncStatus && Array.isArray(syncStatus.availableTimes) && syncStatus.availableTimes.length > 0) {
+            applyBackendTimes(syncStatus.availableTimes);
+          } else if (availability && availability.availableTimes.length > 0) {
+            applyBackendTimes(availability.availableTimes);
           }
         } else {
           setBackendStatus("offline");
@@ -291,7 +385,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       cancelIdle();
     };
-  }, [isMapWorkspace]);
+  }, [isMapWorkspace, applyBackendTimes]);
 
   const [regionSeries, setRegionSeries] = useState<number[]>([64, 68, 72, 78, 74, 69, 66, 70]);
   const [savedWorks, setSavedWorks] = useState<GalleryWork[]>([]);
@@ -329,8 +423,9 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     void resolveTerritoryByCodeOrName(code, selection.id, selection.name, "50m").then((resolved) => {
       if (cancelled || !resolved) return;
-      setSelectionHistory((prev) =>
-        prev.map((item) =>
+      setHistoryState((prev) => ({
+        ...prev,
+        items: prev.items.map((item) =>
           item.id === selection.id && item.territoryCode === code && !item.boundaryGeometry
             ? {
                 ...item,
@@ -342,8 +437,8 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
                 center: resolved.center,
               }
             : item
-        )
-      );
+        ),
+      }));
     });
     return () => {
       cancelled = true;
@@ -355,6 +450,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     if (hydratedRef.current || typeof window === "undefined") return;
     hydratedRef.current = true;
 
+    let restoredSavedWorks: GalleryWork[] = [];
     try {
       const rawRegion = window.sessionStorage.getItem(STORAGE_KEYS.region);
       if (rawRegion) {
@@ -373,27 +469,25 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
               center: parsed.center,
             }
           );
-          setSelectionHistory([restored]);
-          setHistoryIndex(0);
+          setHistoryState({ items: [restored], index: 0 });
         }
       }
       const rawSaved = window.localStorage.getItem(STORAGE_KEYS.savedWorks);
       if (rawSaved) {
         const parsed = JSON.parse(rawSaved) as GalleryWork[];
         if (Array.isArray(parsed)) {
-          setSavedWorks(
-            parsed.filter(
-              (work) =>
-                !getRegionLayerRestriction(
-                  {
-                    id: work.regionId,
-                    name: work.region,
-                    territoryCode: work.territoryCode,
-                  },
-                  work.variable
-                )
-            )
+          restoredSavedWorks = parsed.filter(
+            (work) =>
+              !getRegionLayerRestriction(
+                {
+                  id: work.regionId,
+                  name: work.region,
+                  territoryCode: work.territoryCode,
+                },
+                work.variable
+              )
           );
+          setSavedWorks(restoredSavedWorks);
         }
       }
       const rawBookmarks = window.localStorage.getItem(STORAGE_KEYS.bookmarks);
@@ -413,17 +507,21 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     const tParam = params.get("t");
     const tempoParam = params.get("tempo");
     const keyParam = params.get("key");
+    const waveformParam = params.get("waveform") as OscillatorWaveform | null;
+    const densityParam = params.get("density");
+    const brightnessParam = params.get("brightness");
+    const pitchParam = params.get("pitch");
+    const spreadParam = params.get("spread");
 
     if (workId) {
-      const work = galleryWorks.find((item) => item.id === workId);
+      const work = [...restoredSavedWorks, ...galleryWorks].find((item) => item.id === workId);
       if (work) {
         const nextSel = makeSelection(work.regionId, work.region, work.polygon, "gallery", {
           territoryCode: work.territoryCode,
           boundaryKind: work.territoryCode ? "territory" : "drawn",
           boundaryGeometry: work.boundaryGeometry,
         });
-        setSelectionHistory([nextSel]);
-        setHistoryIndex(0);
+        setHistoryState({ items: [nextSel], index: 0 });
         setActiveLayer(work.variable);
         setTimeIndex(Math.max(0, Math.min(timeSlots.length - 1, work.timeIndex)));
         setMapping((prev) => ({
@@ -443,13 +541,30 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     if (regionId) {
       const preset = presetSelections.find((item) => item.id === regionId);
       if (preset) {
-        setSelectionHistory([preset]);
-        setHistoryIndex(0);
+        setHistoryState({ items: [preset], index: 0 });
         setCameraState((prev) => ({
           ...prev,
           center: preset.center,
           zoom: zoomForBounds(preset.bounds),
         }));
+      } else if (regionId.startsWith("territory-")) {
+        void resolveTerritoryByCodeOrName(regionId).then((resolved) => {
+          if (!resolved) return;
+          const next = makeSelection(resolved.id, resolved.name, resolved.polygon, "custom", {
+            boundaryGeometry: resolved.boundaryGeometry,
+            boundaryKind: "territory",
+            territoryCode: resolved.territoryCode,
+            bounds: resolved.bounds,
+            areaKm2: resolved.areaKm2,
+            center: resolved.center,
+          });
+          setHistoryState({ items: [next], index: 0 });
+          setCameraState((prev) => ({
+            ...prev,
+            center: resolved.center,
+            zoom: resolved.zoom,
+          }));
+        });
       }
     }
     if (layerParam && ["PM25_RH35", "AOD", "NO2", "SO2", "CO", "O3"].includes(layerParam)) {
@@ -463,6 +578,21 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     }
     if (keyParam) {
       setMapping((prev) => ({ ...prev, musicalKey: keyParam }));
+    }
+    if (waveformParam && ["sine", "triangle", "sawtooth", "square"].includes(waveformParam)) {
+      setMapping((prev) => ({ ...prev, waveform: waveformParam }));
+    }
+    if (densityParam !== null && !Number.isNaN(Number(densityParam))) {
+      setMapping((prev) => ({ ...prev, density: Math.max(0, Math.min(1, Number(densityParam))) }));
+    }
+    if (brightnessParam !== null && !Number.isNaN(Number(brightnessParam))) {
+      setMapping((prev) => ({ ...prev, brightness: Math.max(0, Math.min(1, Number(brightnessParam))) }));
+    }
+    if (pitchParam !== null && !Number.isNaN(Number(pitchParam))) {
+      setMapping((prev) => ({ ...prev, pitchSensitivity: Math.max(0, Math.min(1, Number(pitchParam))) }));
+    }
+    if (spreadParam !== null && !Number.isNaN(Number(spreadParam))) {
+      setMapping((prev) => ({ ...prev, spatialSpread: Math.max(0, Math.min(1, Number(spreadParam))) }));
     }
   }, [setActiveLayer]);
 
@@ -498,10 +628,16 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     const controller = new AbortController();
     activeStatsAbortRef.current = controller;
 
+    const activeTimestamp =
+      availableTimestamps[Math.max(0, Math.min(availableTimestamps.length - 1, timeIndex))] ??
+      timeSlots[Math.max(0, Math.min(timeSlots.length - 1, timeIndex))] ??
+      "2026-11-12T00:30:00Z";
+
     setRegionStats((prev) => ({
       ...prev,
       variable: activeLayer,
       unit: getLayerDefinition(activeLayer).unit,
+      timestamp: activeTimestamp,
       loading: true,
     }));
 
@@ -511,7 +647,8 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       selection.bounds,
       selection.polygon,
       selection.boundaryGeometry,
-      controller.signal
+      controller.signal,
+      activeTimestamp
     )
       .then((stats) => {
         if (!controller.signal.aborted) {
@@ -531,7 +668,16 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
         activeStatsAbortRef.current = null;
       }
     };
-  }, [isMapWorkspace, selection.polygon, selection.bounds, selection.boundaryGeometry, activeLayer, timeIndex]);
+  }, [
+    isMapWorkspace,
+    selection.polygon,
+    selection.bounds,
+    selection.boundaryGeometry,
+    activeLayer,
+    timeIndex,
+    availableTimestamps,
+    syncEpoch,
+  ]);
 
   const initialSeriesSettledRef = useRef(false);
 
@@ -547,6 +693,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     const controller = new AbortController();
     activeSeriesAbortRef.current = controller;
 
+    const anchorTimestamp = availableTimestamps[0] ?? timeSlots[0] ?? "2026-11-12T00:30:00Z";
     const timeoutMs = initialSeriesSettledRef.current ? 240 : 1800;
     const cancelIdle = scheduleWhenIdle(() => {
       if (controller.signal.aborted) return;
@@ -556,7 +703,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
         selection.polygon,
         selection.boundaryGeometry,
         selection.bounds,
-        undefined,
+        anchorTimestamp,
         controller.signal
       )
         .then((series) => {
@@ -576,7 +723,15 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       }
       cancelIdle();
     };
-  }, [isMapWorkspace, selection.polygon, selection.boundaryGeometry, selection.bounds, activeLayer]);
+  }, [
+    isMapWorkspace,
+    selection.polygon,
+    selection.boundaryGeometry,
+    selection.bounds,
+    activeLayer,
+    availableTimestamps,
+    syncEpoch,
+  ]);
 
   const setCamera = useCallback(
     (patch: Partial<MapCameraState> | ((prev: MapCameraState) => MapCameraState)) => {
@@ -593,17 +748,16 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
-  const pushSelection = useCallback(
-    (next: GeographicSelection) => {
-      setSelectionHistory((prev) => {
-        const sliced = prev.slice(0, historyIndex + 1);
-        const updated = [...sliced, next];
-        setHistoryIndex(updated.length - 1);
-        return updated;
-      });
-    },
-    [historyIndex]
-  );
+  const pushSelection = useCallback((next: GeographicSelection) => {
+    setHistoryState((prev) => {
+      const sliced = prev.items.slice(0, prev.index + 1);
+      const updated = [...sliced, next];
+      return {
+        items: updated,
+        index: updated.length - 1,
+      };
+    });
+  }, []);
 
   const selectTerritory = useCallback(
     (territory: TerritorySelectionPayload) => {
@@ -720,12 +874,18 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   );
 
   const undoPolygon = useCallback(() => {
-    setHistoryIndex((idx) => Math.max(0, idx - 1));
+    setHistoryState((prev) => ({
+      ...prev,
+      index: Math.max(0, prev.index - 1),
+    }));
   }, []);
 
   const redoPolygon = useCallback(() => {
-    setHistoryIndex((idx) => Math.min(selectionHistory.length - 1, idx + 1));
-  }, [selectionHistory.length]);
+    setHistoryState((prev) => ({
+      ...prev,
+      index: Math.min(prev.items.length - 1, prev.index + 1),
+    }));
+  }, []);
 
   const clearSelection = useCallback(() => {
     const empty: GeographicSelection = {
@@ -753,7 +913,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     (titleOverride?: string): AudioCompositionSpec => {
       const layerDef = getLayerDefinition(activeLayer);
       return {
-        id: `${selection.id}-${activeLayer}-${timeIndex}`,
+        id: `${selection.id}-${activeLayer}`,
         title: titleOverride ?? `${selection.name} · ${layerDef.short}`,
         regionName: selection.name,
         variable: activeLayer,
@@ -764,14 +924,25 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
         durationSec: 30,
       };
     },
-    [selection.id, selection.name, activeLayer, timeIndex, regionSeries, mapping]
+    [selection.id, selection.name, activeLayer, regionSeries, mapping]
   );
 
   // Keep Web Audio synthesizer + preview schedule synchronized live with mapping changes on map workspace routes
   useEffect(() => {
     if (!isMapWorkspace) return;
     const spec = buildCompositionSpec();
-    sonificationService.syncPreviewSpec(spec);
+    const clock = sonificationService.getClockState();
+    const activeId = clock.activeCompositionId;
+    const isExternalTrackPlaying =
+      clock.playbackState === "playing" &&
+      Boolean(activeId) &&
+      (activeId!.startsWith("gallery-") ||
+        activeId!.startsWith("learn-") ||
+        activeId!.startsWith("sandbox-") ||
+        activeId!.startsWith("concept-"));
+    if (!isExternalTrackPlaying) {
+      sonificationService.syncPreviewSpec(spec);
+    }
   }, [isMapWorkspace, buildCompositionSpec]);
 
   const loadWorkContext = useCallback(
@@ -816,7 +987,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   const saveWorkToGallery = useCallback(
     (customTitle?: string): GalleryWork => {
       const layerDef = getLayerDefinition(activeLayer);
-      const timestamp = timeSlots[timeIndex] ?? timeSlots[0];
+      const timestamp = availableTimestamps[timeIndex] ?? timeSlots[timeIndex] ?? timeSlots[0];
       const newWork: GalleryWork = {
         id: `work-${Date.now()}`,
         title: customTitle?.trim() || `${selection.name} (${layerDef.short})`,
@@ -856,7 +1027,15 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       });
       return newWork;
     },
-    [activeLayer, timeIndex, selection, mapping, regionSeries, regionStats.sourceLabel]
+    [
+      activeLayer,
+      timeIndex,
+      availableTimestamps,
+      selection,
+      mapping,
+      regionSeries,
+      regionStats.sourceLabel,
+    ]
   );
 
   const toggleBookmark = useCallback((workId: string) => {
@@ -949,7 +1128,10 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       regionSeries,
       backendStatus,
       availableTimestamps,
+      nasaSyncStatus,
+      isSyncingNasa,
       refreshBackendConnection,
+      syncNasaData,
       savedWorks,
       bookmarkedIds,
       canUndoPolygon: historyIndex > 0,
@@ -996,7 +1178,10 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       regionSeries,
       backendStatus,
       availableTimestamps,
+      nasaSyncStatus,
+      isSyncingNasa,
       refreshBackendConnection,
+      syncNasaData,
       savedWorks,
       bookmarkedIds,
       historyIndex,

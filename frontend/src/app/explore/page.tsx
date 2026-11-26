@@ -40,6 +40,7 @@ import {
   DataBadge,
   LayerList,
   Legend,
+  NasaLiveSyncControl,
   SiteFooter,
   TerritorySelect,
   Timeline,
@@ -113,14 +114,16 @@ export default function ExplorePage() {
   const layerDef = getLayerDefinition(activeLayer);
   const pm25Restriction = getLayerRestriction("PM25_RH35");
   const compositionSpec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
+  const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
+  const activeUtcTimestamp = activeTimeSlots[timeIndex] ?? activeTimeSlots[0] ?? timeSlots[0];
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
     const id = window.setInterval(() => {
-      setTimeIndex((prev) => (prev + 1) % timeSlots.length);
+      setTimeIndex((prev) => (prev + 1) % activeTimeSlots.length);
     }, 1500);
     return () => window.clearInterval(id);
-  }, [timelinePlaying, setTimeIndex, scientific.enabled]);
+  }, [timelinePlaying, setTimeIndex, scientific.enabled, activeTimeSlots.length]);
 
   const matchingPlaces = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -239,15 +242,18 @@ export default function ExplorePage() {
           <h1>Earth Explorer</h1>
           <p>Browse territory borders overlaid with NASA air quality fields and click any country or draw a basin to hear its curve.</p>
         </div>
-        <DataBadge
-          label={
-            regionStats.sourceKind === "backend-netcdf" || backendStatus === "live"
-              ? `NASA GEOS-CF v2 · Live API (${(availableTimestamps[0] ?? timeSlots[0] ?? "2026-11-12").slice(0, 10)})`
-              : backendStatus === "checking"
-              ? "NASA GEOS-CF v2 · Checking API"
-              : `NASA GEOS-CF v2 · Offline Raster (${(timeSlots[0] ?? "2026-11-12").slice(0, 10)})`
-          }
-        />
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <NasaLiveSyncControl />
+          <DataBadge
+            label={
+              regionStats.sourceKind === "backend-netcdf" || backendStatus === "live"
+                ? `NASA GEOS-CF v2 · Live API (${(activeTimeSlots[activeTimeSlots.length - 1] ?? "2026-11-12").slice(0, 10)})`
+                : backendStatus === "checking"
+                ? "NASA GEOS-CF v2 · Checking API"
+                : `NASA GEOS-CF v2 · Offline Raster (${(timeSlots[0] ?? "2026-11-12").slice(0, 10)})`
+            }
+          />
+        </div>
       </div>
 
       <div className="b-container b-explore-toolbar">
@@ -374,7 +380,7 @@ export default function ExplorePage() {
               <h2>Data layers</h2>
             </div>
             <p className="b-muted b-tabular" style={{ fontSize: 11, margin: "0 0 8px" }}>
-              {formatUtc(timeSlots[timeIndex] ?? timeSlots[0])}
+              {formatUtc(activeUtcTimestamp)}
             </p>
             <LayerList
               value={activeLayer}
@@ -615,14 +621,14 @@ export default function ExplorePage() {
           >
             <div className="b-preview-content">
               <h2>{selection.name}</h2>
-              <p className="b-muted b-tabular">{formatUtc(timeSlots[timeIndex] ?? timeSlots[0])}</p>
+              <p className="b-muted b-tabular">{formatUtc(activeUtcTimestamp)}</p>
 
               <AudioTransport
                 compact
                 title={`${layerDef.short} point tone preview`}
                 spec={compositionSpec}
                 onStepSlot={(delta) =>
-                  setTimeIndex((prev) => (prev + delta + timeSlots.length) % timeSlots.length)
+                  setTimeIndex((prev) => (prev + delta + activeTimeSlots.length) % activeTimeSlots.length)
                 }
               />
 
@@ -786,6 +792,7 @@ export default function ExplorePage() {
           onChange={setTimeIndex}
           playing={timelinePlaying}
           onTogglePlay={() => setTimelinePlaying((v) => !v)}
+          timestamps={activeTimeSlots}
         />
       </div>
 
