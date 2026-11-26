@@ -51,7 +51,13 @@ class Settings(BaseSettings):
     INGEST_REQUEST_TIMEOUT: int = 60
     INGEST_MAX_RETRIES: int = 3
     INGEST_MAX_CONCURRENCY: int = 4
-    MAX_RAW_FILES_TO_KEEP: int = 10
+    MAX_RAW_FILES_TO_KEEP: int = 24
+
+    # Automated NASA GEOS-CF Live Sync Configuration
+    NASA_AUTO_SYNC_ENABLED: bool = False
+    NASA_AUTO_SYNC_INTERVAL_MINUTES: int = 180
+    NASA_AUTO_SYNC_LATEST_HOURS: int = 8
+    NASA_AUTO_SYNC_STEP_HOURS: int = 3
 
     # Cache Configuration
     CACHE_ENABLED: bool = True

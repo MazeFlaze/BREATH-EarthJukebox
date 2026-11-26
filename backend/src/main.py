@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -13,7 +14,20 @@ from .api.routes.locations import router as locations_router
 from .api.routes.scientific_sessions import router as scientific_sessions_router
 from .core.config import settings
 from .core.database import init_db
+from .services.nasa_sync_service import nasa_auto_sync_service
 from .utils.logger import logger
+
+
+async def _periodic_nasa_sync_loop() -> None:
+    """Background loop that periodically syncs latest NASA GEOS-CF granules when enabled."""
+    interval_seconds = max(1, int(settings.NASA_AUTO_SYNC_INTERVAL_MINUTES)) * 60
+    while True:
+        try:
+            logger.info("Starting scheduled NASA GEOS-CF background sync...")
+            nasa_auto_sync_service.trigger_sync(background=True)
+        except Exception as exc:
+            logger.warning(f"Scheduled NASA sync trigger warning: {exc}")
+        await asyncio.sleep(interval_seconds)
 
 
 @asynccontextmanager
@@ -24,7 +38,20 @@ async def lifespan(app: FastAPI):
         init_db()
     except Exception as e:
         logger.warning(f"Database initialization notice: {e}")
-    yield
+
+    sync_task: asyncio.Task | None = None
+    if settings.NASA_AUTO_SYNC_ENABLED:
+        sync_task = asyncio.create_task(_periodic_nasa_sync_loop())
+
+    try:
+        yield
+    finally:
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(

@@ -1,23 +1,23 @@
-from typing import List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Path
-from sqlalchemy.orm import Session
+from typing import List, Dict, Any, Optional
+from fastapi import APIRouter, Body, HTTPException, Path
 
-from ...core.database import get_db
 from ...api.schemas.dataset_metadata_schema import (
     DatasetSummary,
     VariableMeta,
     DatasetAvailability,
+    DatasetSyncRequest,
+    DatasetSyncStatus,
 )
 from ...providers.geos_cf import GEOSCFProvider
-from ...repositories.dataset_repository import DatasetRepository
 from ...services.data_service import backend_data_service
+from ...services.nasa_sync_service import nasa_auto_sync_service
 
 router = APIRouter(prefix="/datasets", tags=["Dataset Metadata"])
 geos_cf_provider = GEOSCFProvider()
 
 
 @router.get("", response_model=List[DatasetSummary], summary="List Available Datasets")
-def list_datasets(db: Session = Depends(get_db)):
+def list_datasets():
     """Returns all available atmospheric products in the system."""
     geos_meta = geos_cf_provider.get_source_metadata()
     datasets = [
@@ -105,13 +105,12 @@ def get_dataset_variables(
 @router.get("/{dataset_id}/availability", response_model=DatasetAvailability, summary="Get Dataset Availability")
 def get_dataset_availability(
     dataset_id: str = Path(..., description="Unique dataset identifier"),
-    db: Session = Depends(get_db),
 ):
     """Returns available temporal range and timestamps for a dataset."""
     if dataset_id != geos_cf_provider.DATASET_ID:
         # Check in memory datasets
         if dataset_id == "nasa-svs5533-geos-cf-2024":
-            ds = backend_data_service.get_dataset("air_quality")
+            ds = backend_data_service.get_dataset("svs5533") or backend_data_service.get_dataset("air_quality")
             times = [o.timestamp for o in ds.observations] if ds else []
             return DatasetAvailability(
                 datasetId=dataset_id,
@@ -140,3 +139,28 @@ def get_dataset_availability(
         timeRange={"start": start_time, "end": end_time},
         totalGranules=len(available_times),
     )
+
+
+@router.post("/{dataset_id}/sync", response_model=DatasetSyncStatus, summary="Trigger Live NASA GEOS-CF Sync")
+def trigger_dataset_sync(
+    dataset_id: str = Path(..., description="Unique dataset identifier"),
+    request: Optional[DatasetSyncRequest] = Body(default=None),
+):
+    """Probes NASA NCCS DataShare backward for the latest available GEOS-CF v2 granules and syncs local storage."""
+    opts = request or DatasetSyncRequest()
+    return nasa_auto_sync_service.trigger_sync(
+        dataset_id=dataset_id,
+        latest_hours=opts.latestHours,
+        step_hours=opts.stepHours,
+        max_probe_hours=opts.maxProbeHours,
+        scientific_only=opts.scientificOnly,
+        background=opts.background,
+    )
+
+
+@router.get("/{dataset_id}/sync/status", response_model=DatasetSyncStatus, summary="Get NASA GEOS-CF Sync Status")
+def get_dataset_sync_status(
+    dataset_id: str = Path(..., description="Unique dataset identifier"),
+):
+    """Returns current live sync state, progress counters, and available timestamps."""
+    return nasa_auto_sync_service.get_status(dataset_id=dataset_id)
