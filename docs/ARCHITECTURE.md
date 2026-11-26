@@ -9,49 +9,48 @@ This document describes the decoupled architectural foundation of **BREATHE**, d
 ```mermaid
 flowchart TD
     subgraph NASAData["NASA Earth Observation Providers"]
+        NCCS["NASA NCCS GEOS-CF v2 Archive & OPeNDAP"]
         GIBS["NASA GIBS (WMTS Tiles)"]
         CMR["NASA Earthdata CMR API"]
     end
 
-    subgraph BackendModule["backend/ (Python 3.12 + FastAPI + Pandas)"]
-        RawData["backend/src/data/raw/"]
-        Processor["NasaAodProcessor (Pandas)"]
-        ProcessedData["backend/src/data/processed/"]
-        BackendService["DataService Singleton"]
+    subgraph BackendModule["backend/ (Python 3.12 + FastAPI + xarray/NetCDF4 + SQLAlchemy)"]
+        Archive["NASA_ARCHIVE_ROOT & DATA_STORAGE_ROOT (.nc4)"]
+        CatalogRoot["GEOS_CF_CATALOG_ROOT (detail.json + native-*.f32)"]
+        AutoSync["NasaAutoSyncService (/api/v1/datasets/{id}/sync)"]
+        Processors["NetCDFProcessor, ObservationNormalizer & ScientificSessionProcessor"]
+        QueryServices["Spatial, Temporal, Region & ScientificSession Services"]
+        Database["Neon Serverless PostgreSQL / SQLite Fallback"]
         FastAPI["FastAPI REST API (/api/v1)"]
-        Pydantic["Pydantic v2 Schemas"]
 
-        RawData --> Processor
-        CMR -.-> RawData
-        Processor --> ProcessedData
-        ProcessedData --> BackendService
-        BackendService --> FastAPI
-        Pydantic -. Validates .-> FastAPI
+        NCCS --> AutoSync
+        AutoSync --> Archive
+        AutoSync --> CatalogRoot
+        AutoSync --> Database
+        Archive --> Processors
+        CatalogRoot --> QueryServices
+        Processors --> QueryServices
+        Database <--> QueryServices
+        QueryServices --> FastAPI
     end
 
-    subgraph FrontendModule["frontend/ (Next.js App Router + TypeScript + Tailwind)"]
-        DataServiceTS["dataService.ts (Client Layer)"]
-        LocalMock["src/data/observations.json (Offline Fallback)"]
-        PageController["src/app/page.tsx (App State)"]
-        EarthViz["EarthVisualization (Satellite & Halo)"]
-        TimelineUI["Timeline (Temporal Stepper)"]
-        DataChartUI["DataChart (Recharts Area Plot)"]
-        AudioPlayerUI["AudioPlayer & SoundControls"]
-        AudioHook["useSonification.ts Hook"]
-        AudioService["sonificationService.ts"]
-        WebAudioEngine["Browser Web Audio API (Oscillators + Gain)"]
+    subgraph FrontendModule["frontend/ (Next.js 14 App Router + TypeScript + MapLibre + Web Audio)"]
+        ApiProxy["Next.js Runtime Proxy (/api/v1/[...path]/route.ts)"]
+        BackendApiTS["backendApi.ts, dataService.ts & scientificSession.ts"]
+        OfflineAssets["public/images/geos-cf/*.png & src/data/observations.json"]
+        RasterEngine["geosCfRaster.ts + Web Worker Tile Pool"]
+        Contexts["BreatheContext.tsx & ScientificSessionContext.tsx"]
+        Routes["/explore, /explore/region, /studio, /gallery, /learn"]
+        AudioEngine["sonificationService.ts + GeosCfStreamAudio (AudioWorklet)"]
 
-        LocalMock --> DataServiceTS
-        FastAPI == "REST /api/v1/observations/aod" ==> DataServiceTS
-        GIBS -. "Imagery Tiles" .-> EarthViz
-        DataServiceTS --> PageController
-        PageController --> EarthViz
-        PageController --> TimelineUI
-        PageController --> DataChartUI
-        PageController --> AudioPlayerUI
-        AudioPlayerUI --> AudioHook
-        AudioHook --> AudioService
-        AudioService --> WebAudioEngine
+        FastAPI <== "BACKEND_API_URL" ==> ApiProxy
+        ApiProxy <== "Same-Origin /api/v1/*" ==> BackendApiTS
+        OfflineAssets --> RasterEngine
+        BackendApiTS --> RasterEngine
+        BackendApiTS --> Contexts
+        RasterEngine --> Contexts
+        Contexts --> Routes
+        Routes --> AudioEngine
     end
 ```
 
@@ -61,52 +60,49 @@ flowchart TD
 
 ```text
 BREATHE-EarthJukebox/
-├── frontend/                   # Frontend Client (Next.js, React, Web Audio)
-│   ├── public/                 # Static imagery, icons, audio samples
+├── frontend/                   # Frontend Client (Next.js 14 Standalone, React 18, Web Audio)
+│   ├── public/                 # GEOS-CF equirectangular PNGs, AudioWorklet modules, raster worker
 │   ├── src/
-│   │   ├── app/                # App Router (page.tsx, layout.tsx, globals.css)
-│   │   ├── components/         # Layout, visualization, audio, science
-│   │   ├── hooks/              # useSonification hook
-│   │   ├── services/           # dataService.ts, sonificationService.ts
-│   │   ├── types/              # observation.ts, dataset.ts, audio.ts
-│   │   ├── data/               # observations.json (Mock data fallback)
-│   │   └── lib/                # Shared utilities (formatters, interpolators)
-│   ├── package.json
-│   ├── tsconfig.json
-│   ├── next.config.mjs
-│   ├── tailwind.config.ts
-│   └── README.md
+│   │   ├── app/                # App Router (/explore, /studio, /gallery, /learn, /api/v1/[...path])
+│   │   ├── components/         # breathe/ (GeoMap, MapScanOverlay, SharedUI), scientific/, landing/
+│   │   ├── context/            # BreatheContext.tsx, ScientificSessionContext.tsx
+│   │   ├── hooks/              # useSonification.ts
+│   │   ├── services/           # backendApi.ts, dataService.ts, scientificSession.ts, sonificationService.ts
+│   │   ├── types/              # breathe.ts, scientificSession.ts, geosCfDetail.ts, observation.ts, audio.ts
+│   │   ├── data/               # observations.json (Verified GEOS-CF v2 offline M4 dataset)
+│   │   └── lib/                # geosCfRaster.ts, breatheData.ts, worldBoundaries.ts, antimeridian.ts
+│   ├── tests/                  # Contract, proxy, raster, map lock, and boundary test suites
+│   ├── scripts/                # test runners & scientific parity fixtures
+│   ├── Dockerfile
+│   └── package.json
 │
-├── backend/                    # Scientific Backend (FastAPI, Pandas)
+├── backend/                    # Scientific Backend (FastAPI, xarray, NetCDF4, SQLAlchemy, Psycopg 3)
 │   ├── src/
 │   │   ├── api/
-│   │   │   ├── routes/         # /health, /observations/aod
-│   │   │   └── schemas/        # observation_schema.py (Pydantic models)
-│   │   ├── services/           # data_service.py
-│   │   ├── processors/         # nasa_aod_processor.py (Pandas cleaning)
-│   │   ├── data/
-│   │   │   ├── raw/            # Ingested NASA raw files
-│   │   │   └── processed/      # Normalized datasets (aod_nasa_processed.json)
-│   │   ├── utils/              # Structured logger
-│   │   └── main.py             # FastAPI entrypoint & CORS
-│   ├── tests/                  # Pytest test suite
-│   ├── scripts/                # fetch_nasa_data.py ingestion CLI
-│   ├── requirements.txt
-│   └── README.md
+│   │   │   ├── routes/         # health.py, datasets.py, locations.py, jukebox.py, observations.py, scientific_sessions.py
+│   │   │   └── schemas/        # dataset_metadata_schema.py, jukebox_schema.py, observation_schema.py, scientific_session_schema.py
+│   │   ├── core/               # config.py, database.py, cache.py
+│   │   ├── models/             # entities.py (Location, DatasetSource, DatasetAsset, ObservationSample)
+│   │   ├── providers/          # geos_cf.py, geos_cf_provenance.py
+│   │   ├── processors/         # netcdf_processor.py, observation_normalizer.py, scientific_session_processor.py
+│   │   ├── repositories/       # dataset_repository.py, location_repository.py, observation_repository.py
+│   │   ├── services/           # nasa_sync_service.py, region/spatial/temporal_query_service.py, scientific_session_service.py
+│   │   └── main.py             # FastAPI entrypoint, CORS & optional auto-sync background lifespan
+│   ├── tests/                  # Pytest suite (API, NetCDF, polygon masking, scientific sessions, auto-sync)
+│   ├── scripts/                # run_data_pipeline.py, sync_verified_catalog.py, ingest_geos_cf.py, render_geos_cf_maps.py
+│   ├── Dockerfile
+│   └── pyproject.toml
 │
-├── docs/                       # Shared Documentation & Contracts
-│   ├── PROJECT_OVERVIEW.md     # Vision & user journey
+├── docs/                       # Shared Architecture & Interface Contracts
 │   ├── ARCHITECTURE.md         # This document
-│   ├── SRS.md                  # Software Requirements Specification (IEEE 830)
-│   ├── DATA_CONTRACT.md        # Observation & Dataset schema
-│   ├── SONIFICATION_CONTRACT.md# Audio mapping & lifecycle specs
-│   ├── TEAM_TASKS.md           # 24-hour sprint task breakdown
-│   └── CONTRIBUTING.md         # Git conventions & file ownership
+│   ├── DATA_CONTRACT.md        # Fullstack API & schema contract
+│   ├── DATA_PIPELINE_API_SPEC.md # GEOS-CF v2 data pipeline, Jukebox & Auto-Sync API spec
+│   ├── SCIENTIFIC_SESSION_CONTRACT.md # Verified native-grid scientific session contract
+│   └── SONIFICATION_CONTRACT.md # Web Audio synthesizer & AudioWorklet contract
 │
-├── .editorconfig
-├── .gitignore
-├── .env.example
-└── README.md
+├── docker-compose.yml
+├── scripts/deploy-azure.sh
+└── package.json
 ```
 
 ---
@@ -115,23 +111,23 @@ BREATHE-EarthJukebox/
 
 | Workstream | Role | Primary Directory | Ownership Rules |
 | :--- | :--- | :--- | :--- |
-| **N01 – Data Engineering** | NASA Earthdata retrieval, data cleaning, API delivery | `backend/` | Owns Python scripts, processors, schemas, and endpoints. |
-| **N02 – Scientific Research** | Variable definition, physical accuracy, units | `docs/`, `backend/src/processors/` | Validates AOD $\ne$ AQI, verifies measurement units. |
-| **N03 – Sonification** | Web Audio API synthesizer, tone transfer functions | `frontend/src/services/sonificationService.ts`, `hooks/` | Controls audio synthesis exclusively on client side. |
-| **N04 – Frontend Development** | Main layout, timeline, charts, UI reactivity | `frontend/src/` | Connects UI components to `dataService` and audio hooks. |
-| **N05 – UI/UX & Storytelling** | Visual identity, NASA imagery curation, styling | `frontend/public/`, `src/app/` | Curates visual textures and theme aesthetics. |
-| **N06 – Integration & QA** | System integration, cross-module testing, review | Root configs, `docs/` | Enforces contracts, verifies PRs, oversees submission. |
+| **N01 – Data Engineering** | NASA GEOS-CF v2 retrieval, NetCDF-4 ingestion, Auto-Sync & Jukebox APIs | `backend/` | Owns Python providers, processors, schemas, and FastAPI routes. |
+| **N02 – Scientific Research** | Physical unit calibration (`ppbv`, `µg/m³`), cosine-lat weighting, EDA | `docs/`, `backend/src/processors/` | Validates `PM25_RH35` $\ne$ `AOD` $\ne$ `AQI`, verifies unit conversions. |
+| **N03 – Sonification** | Web Audio sequencer, 2D spatial scan chimes & Scientific AudioWorklet | `frontend/src/services/sonificationService.ts`, `geosCfStreamAudio.ts` | Controls client-side Web Audio synthesis and shared `AudioContext`. |
+| **N04 – Frontend Development** | 3D/2D MapLibre workspace (`/explore`, `/studio`), timeline, Live NASA Sync UI | `frontend/src/` | Connects UI components to `BreatheContext`, `ScientificSessionContext`, and `/api/v1` proxy. |
+| **N05 – UI/UX & Storytelling** | Visual direction, equirectangular colormaps, Gallery & Learning Lab | `frontend/public/`, `frontend/src/app/` | Curates visual textures, map colormaps, and editorial layouts. |
+| **N06 – Integration & QA** | Cross-stack contracts, runtime proxy, Docker/Azure CI/CD, security | Root configs, `docs/`, `.github/workflows/` | Enforces contracts, secret scanning, and deployment pipelines. |
 
 ---
 
 ## 4. Communication & Integration Protocol
 
-1. **Protocol:** REST over HTTP/JSON.
-2. **CORS:** The FastAPI backend authorizes cross-origin requests from `http://localhost:3000`.
-3. **Resilience / Fallback:**
-   - The frontend's `dataService.ts` queries `GET http://localhost:8000/api/v1/observations/aod`.
-   - If the backend is active, live/processed observations are displayed seamlessly.
-   - If the backend is unreachable or not started, the frontend falls back silently to `frontend/src/data/observations.json`, ensuring the UI never fails during live judging or offline testing.
-4. **Data Contract Consistency:**
-   - Frontend TypeScript `Observation` interface matches Backend Pydantic `ObservationSchema`.
-   - Frontend TypeScript `Dataset` interface matches Backend Pydantic `DatasetSchema`.
+1. **Same-Origin Next.js Runtime Proxy (`/api/v1/[...path]/route.ts`):**
+   - Browser clients default to relative `/api/v1/...` requests when `NEXT_PUBLIC_BACKEND_URL` is unset.
+   - The Next.js server forwards `/api/v1/*` at runtime to `BACKEND_API_URL` (`http://backend:8000` in Docker Compose, `https://<backend-fqdn>` on Azure Container Apps, or `http://localhost:8000` in local dev).
+2. **Live NASA Auto-Sync & Dynamic Timeline (`NasaAutoSyncService` ↔ `BreatheContext.tsx`):**
+   - Users can trigger `POST /api/v1/datasets/geos-cf-v2-aqc/sync` from the UI (**"Sync NASA Live"**) or enable periodic background syncing via `NASA_AUTO_SYNC_ENABLED=true`.
+   - `BreatheContext` polls `GET /api/v1/datasets/geos-cf-v2-aqc/sync/status` and binds `availableTimestamps` from `GET /api/v1/datasets/geos-cf-v2-aqc/availability` to the active timeline.
+3. **Offline Fallback & Circuit Breaker (`geosCfRaster.ts` & `dataService.ts`):**
+   - `fetchBackendRegionStats`, `samplePolygonSeries`, and `samplePointSeries` query `/api/v1/jukebox/region` and `/api/v1/jukebox/temporal` first. On network failure or timeout, a 30-second circuit breaker activates and seamlessly samples the committed 1920×1080 equirectangular GEOS-CF v2 PNGs (`frontend/public/images/geos-cf/*.png`).
+   - `dataService.ts` queries `/api/v1/observations/air-quality` (preferring verified `geos_cf_offline_maps.json` over synthetic prototype data) and never downgrades a verified `isMock: false` dataset to a mock dataset.

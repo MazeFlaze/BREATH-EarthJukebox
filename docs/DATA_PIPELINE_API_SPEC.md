@@ -25,10 +25,12 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`PM25_RH35`** | Fine Particulate Matter ($\le 2.5\,\mu\text{m}$) | NASA GMAO GEOS-CF v2 Analysis | $\text{ug m}^{-3}$ | $\mu\text{g}/\text{m}^3$ | Mass Concentration | $[0.0, 250.0]\,\mu\text{g}/\text{m}^3$ (WHO/EPA AQI) |
 | **`PM10_RH35`** | Coarse Particulate Matter ($\le 10\,\mu\text{m}$) | NASA GMAO GEOS-CF v2 Analysis | $\text{ug m}^{-3}$ | $\mu\text{g}/\text{m}^3$ | Mass Concentration | $[0.0, 500.0]\,\mu\text{g}/\text{m}^3$ |
-| **`CO`** | Carbon Monoxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{mol}/\text{mol}$ | Gas Mole Fraction | $[0.0, 1.0\times 10^{-6}]\,\text{mol}/\text{mol}$ ($\approx 0 - 1000\,\text{ppb}$) |
-| **`NO2`** | Nitrogen Dioxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{mol}/\text{mol}$ | Gas Mole Fraction | $[0.0, 1.0\times 10^{-7}]\,\text{mol}/\text{mol}$ ($\approx 0 - 100\,\text{ppb}$) |
-| **`O3`** | Tropospheric Ozone | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{mol}/\text{mol}$ | Gas Mole Fraction | $[0.0, 1.0\times 10^{-7}]\,\text{mol}/\text{mol}$ ($\approx 0 - 100\,\text{ppb}$) |
-| **`SO2`** | Sulfur Dioxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{mol}/\text{mol}$ | Gas Mole Fraction | $[0.0, 5.0\times 10^{-8}]\,\text{mol}/\text{mol}$ ($\approx 0 - 50\,\text{ppb}$) |
+| **`CO`** | Carbon Monoxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{ppbv}$ ($\times 10^9$)* | Gas Mole Fraction | $[0.0, 1.0\times 10^{-6}]\,\text{mol}/\text{mol}$ ($\approx 0 - 1000\,\text{ppbv}$) |
+| **`NO2`** | Nitrogen Dioxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{ppbv}$ ($\times 10^9$) | Gas Mole Fraction | $[0.0, 1.0\times 10^{-7}]\,\text{mol}/\text{mol}$ ($\approx 0 - 100\,\text{ppbv}$) |
+| **`O3`** | Tropospheric Ozone | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{ppbv}$ ($\times 10^9$) | Gas Mole Fraction | $[0.0, 1.0\times 10^{-7}]\,\text{mol}/\text{mol}$ ($\approx 0 - 100\,\text{ppbv}$) |
+| **`SO2`** | Sulfur Dioxide | NASA GMAO GEOS-CF v2 Analysis | $\text{mol mol}^{-1}$ | $\text{ppbv}$ ($\times 10^9$) | Gas Mole Fraction | $[0.0, 5.0\times 10^{-8}]\,\text{mol}/\text{mol}$ ($\approx 0 - 50\,\text{ppbv}$) |
+
+*\*Note: Jukebox (`/api/v1/jukebox/*`) and dataset variable metadata (`/api/v1/datasets/{id}/variables`) report `CO` in `ppbv` ($\times 10^9$), whereas the Scientific Session contract (`/api/v1/scientific/*`, `SCIENTIFIC_SESSION_CONTRACT.md`) reports `co` in `ppmv` ($\times 10^6$).*
 
 ### Critical Scientific Rigor Rules:
 1. **$PM_{2.5}$ Mass Concentration $\neq$ Column Optical Depth (AOD)**:
@@ -36,9 +38,9 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
    - Aerosol Optical Depth (AOD) is a vertical column integral of solar light attenuation (dimensionless).
    - They must never be conflated, combined without physical hygroscopic growth models, or mislabeled.
 2. **Gas Mole Fractions**:
-   - Trace gases are provided in $\text{mol}/\text{mol}$ in GEOS-CF.
+   - Trace gases are provided natively in $\text{mol}/\text{mol}$ in GEOS-CF NetCDF-4 granules.
    - Conversion: $1\,\text{mol}/\text{mol} = 10^9\,\text{ppbv} = 10^6\,\text{ppmv}$.
-   - The API reports the exact source unit (`mol mol-1`) and provides calibrated normalization metadata for audio synthesis.
+   - The API reports both the native source unit (`unit: "mol mol-1"`) and the human-readable converted unit (`displayUnit: "ppbv"`, `displayValue`) alongside calibrated normalization metadata for audio synthesis.
 3. **Hourly Time-Averaged Fields**:
    - GEOS-CF product `aqc_tavg_1hr_glo_L1440x721_slv` is a **1-hour time-averaged assimilation**, centered at minute 30 of the hour (`HH:30:00Z`). It represents continuous hourly atmospheric assimilation, not an instantaneous snapshot.
 
@@ -72,13 +74,15 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
   "datasetId": "geos-cf-v2-aqc",
   "variable": "PM25_RH35",
   "unit": "ug m-3",
+  "displayUnit": "µg/m³",
   "dataType": "model_analysis",
   "isMock": false,
   "normalization": {
     "method": "fixed_reference_range",
     "min": 0.0,
     "max": 250.0,
-    "configVersion": "1.0.0-who-air-quality"
+    "configVersion": "1.0.0-who-air-quality",
+    "displayUnit": "µg/m³"
   },
   "points": [
     {
@@ -88,6 +92,8 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 21.03, "lon": 105.85 },
       "gridCoordinates": { "lat": 21.0, "lon": 105.75 },
       "value": 104.0,
+      "displayValue": 104.0,
+      "displayUnit": "µg/m³",
       "normalizedValue": 0.416,
       "quality": "valid"
     },
@@ -98,6 +104,8 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 13.75, "lon": 100.5 },
       "gridCoordinates": { "lat": 13.75, "lon": 100.5 },
       "value": 69.5,
+      "displayValue": 69.5,
+      "displayUnit": "µg/m³",
       "normalizedValue": 0.278,
       "quality": "valid"
     },
@@ -108,6 +116,8 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 1.35, "lon": 103.82 },
       "gridCoordinates": { "lat": 1.25, "lon": 103.75 },
       "value": 34.25,
+      "displayValue": 34.25,
+      "displayUnit": "µg/m³",
       "normalizedValue": 0.137,
       "quality": "valid"
     },
@@ -118,12 +128,15 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 35.68, "lon": 139.69 },
       "gridCoordinates": { "lat": 35.75, "lon": 139.75 },
       "value": 38.0625,
+      "displayValue": 38.0625,
+      "displayUnit": "µg/m³",
       "normalizedValue": 0.1523,
       "quality": "valid"
     }
   ],
   "provenance": {
     "provider": "NASA GMAO",
+    "sourceName": "NASA GMAO GEOS-CF v2",
     "sourceUrl": "https://portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2/ana",
     "productVersion": "v2",
     "spatialResolution": "0.25x0.25 (L1440x721)",
@@ -155,13 +168,15 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
   "datasetId": "geos-cf-v2-aqc",
   "variable": "PM25_RH35",
   "unit": "ug m-3",
+  "displayUnit": "µg/m³",
   "dataType": "model_analysis",
   "isMock": false,
   "normalization": {
     "method": "fixed_reference_range",
     "min": 0.0,
     "max": 250.0,
-    "configVersion": "1.0.0-who-air-quality"
+    "configVersion": "1.0.0-who-air-quality",
+    "displayUnit": "µg/m³"
   },
   "points": [
     {
@@ -171,6 +186,8 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 21.03, "lon": 105.85 },
       "gridCoordinates": { "lat": 21.0, "lon": 105.75 },
       "value": null,
+      "displayValue": null,
+      "displayUnit": "µg/m³",
       "normalizedValue": null,
       "quality": "missing"
     },
@@ -181,6 +198,8 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 21.03, "lon": 105.85 },
       "gridCoordinates": { "lat": 21.0, "lon": 105.75 },
       "value": 104.0,
+      "displayValue": 104.0,
+      "displayUnit": "µg/m³",
       "normalizedValue": 0.416,
       "quality": "valid"
     },
@@ -191,12 +210,15 @@ $$\text{Observation} = f(\text{latitude}, \text{longitude}, \text{time}, \text{v
       "requestedCoordinates": { "lat": 21.03, "lon": 105.85 },
       "gridCoordinates": { "lat": 21.0, "lon": 105.75 },
       "value": null,
+      "displayValue": null,
+      "displayUnit": "µg/m³",
       "normalizedValue": null,
       "quality": "missing"
     }
   ],
   "provenance": {
     "provider": "NASA GMAO",
+    "sourceName": "NASA GMAO GEOS-CF v2",
     "sourceUrl": "https://portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2/ana",
     "productVersion": "v2",
     "spatialResolution": "0.25x0.25 (L1440x721)",
@@ -216,12 +238,33 @@ Returns all active datasets with explicit `isMock` tags:
 - `mock-nasa-aod-series-2026`: `isMock: true` (Prototype AOD development series)
 
 ### B. List Dataset Variables (`GET /api/v1/datasets/{dataset_id}/variables`)
-Returns variable schema, source physical unit, and display representation.
+Returns variable schema, source physical unit (`unit`), and display representation (`displayUnit`, e.g. `"µg/m³"` for particulate matter and `"ppbv"` for trace gases).
 
 ### C. Check Availability (`GET /api/v1/datasets/{dataset_id}/availability`)
-Returns list of available timestamps and total available granules.
+Returns list of available UTC timestamps (`availableTimes`) discovered across `NASA_ARCHIVE_ROOT` and `DATA_STORAGE_ROOT`, `timeRange`, and `totalGranules`.
 
-### D. List Presets (`GET /api/v1/locations`)
+### D. Trigger NASA Live Auto-Sync (`POST /api/v1/datasets/{dataset_id}/sync`) & Sync Status (`GET /api/v1/datasets/{dataset_id}/sync/status`)
+- **`POST /api/v1/datasets/{dataset_id}/sync`**:
+  - Request body (`DatasetSyncRequest`, optional): `{ "latestHours": 8, "stepHours": 3, "scientificOnly": true, "background": true }`.
+  - Probes backward from `latest_midpoint_utc()` on NASA NCCS DataShare (up to 72 hours), downloads missing verified GEOS-CF v2 granules into `NASA_ARCHIVE_ROOT`, ingests metadata/samples into the database, exports the scientific web catalog (`detail.json` / `snapshot.json`), invalidates the in-memory cache, and prunes old granules beyond `MAX_RAW_FILES_TO_KEEP`.
+- **`GET /api/v1/datasets/{dataset_id}/sync/status`**:
+  - Returns `DatasetSyncStatus`:
+    ```json
+    {
+      "datasetId": "geos-cf-v2-aqc",
+      "state": "completed",
+      "progressCompleted": 8,
+      "progressTotal": 8,
+      "latestTimestampUtc": "2026-11-15T21:30:00Z",
+      "availableTimes": ["2026-11-15T00:30:00Z", "..."],
+      "lastSyncedAt": "2026-11-15T22:00:00Z",
+      "lastError": null,
+      "ingestedCount": 8,
+      "skippedCount": 0
+    }
+    ```
+
+### E. List Presets (`GET /api/v1/locations`)
 Returns the 10 preset world locations (Hanoi, Bangkok, Singapore, Tokyo, New York, London, Paris, Sydney, Cairo, São Paulo).
 
 ---

@@ -238,21 +238,39 @@ jobs:
           BACKEND_IMAGE="${ACR_LOGIN_SERVER}/${BACKEND_APP}:${IMAGE_TAG}"
           echo "Deploying Backend Container App (${BACKEND_APP})..."
 
+          BACKEND_SECRET_ARGS=()
+          BACKEND_DB_ENV_ARGS=()
+          if [ -n "${DATABASE_URL}" ]; then
+            BACKEND_SECRET_ARGS+=("database-url=${DATABASE_URL}")
+            BACKEND_DB_ENV_ARGS+=("DATABASE_URL=secretref:database-url")
+          fi
+          if [ -n "${DATABASE_URL_UNPOOLED}" ]; then
+            BACKEND_SECRET_ARGS+=("database-url-unpooled=${DATABASE_URL_UNPOOLED}")
+            BACKEND_DB_ENV_ARGS+=("DATABASE_URL_UNPOOLED=secretref:database-url-unpooled")
+          fi
+
           if az containerapp show --name "${BACKEND_APP}" --resource-group "${RESOURCE_GROUP}" > /dev/null 2>&1; then
             echo "Updating existing Backend Container App..."
+            if [ "${#BACKEND_SECRET_ARGS[@]}" -gt 0 ]; then
+              az containerapp secret set \
+                --name "${BACKEND_APP}" \
+                --resource-group "${RESOURCE_GROUP}" \
+                --secrets "${BACKEND_SECRET_ARGS[@]}" \
+                --output none
+            fi
             az containerapp update \
               --name "${BACKEND_APP}" \
               --resource-group "${RESOURCE_GROUP}" \
               --image "${BACKEND_IMAGE}" \
               --set-env-vars \
-                DATABASE_URL="${DATABASE_URL}" \
-                DATABASE_URL_UNPOOLED="${DATABASE_URL_UNPOOLED}" \
+                ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
                 CORS_ORIGINS="${EFFECTIVE_CORS}" \
                 HOST="0.0.0.0" \
                 PORT="8000" \
                 ENVIRONMENT="production" \
                 DEBUG="False" \
-                GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}"
+                GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
+              --output none
           else
             echo "Creating new Backend Container App with scale-to-zero..."
             az containerapp create \
@@ -269,19 +287,21 @@ jobs:
               --max-replicas 2 \
               --cpu 0.5 \
               --memory 1.0Gi \
+              ${BACKEND_SECRET_ARGS:+--secrets "${BACKEND_SECRET_ARGS[@]}"} \
               --env-vars \
-                DATABASE_URL="${DATABASE_URL}" \
-                DATABASE_URL_UNPOOLED="${DATABASE_URL_UNPOOLED}" \
+                ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
                 CORS_ORIGINS="${EFFECTIVE_CORS}" \
                 HOST="0.0.0.0" \
                 PORT="8000" \
                 ENVIRONMENT="production" \
                 DEBUG="False" \
-                GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}"
+                GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
+              --output none
           fi
 
           # Ensure ReadOnly Azure File Share volume mount stays attached on breathe-backend when storage is provisioned
           if [ "${CATALOG_STORAGE_READY}" = "true" ]; then
+          umask 077
           BACKEND_JSON=$(mktemp /tmp/breathe-backend-app-XXXXXX.json)
           CATALOG_PATCH_YAML=$(mktemp /tmp/breathe-backend-mount-XXXXXX.yaml)
           trap 'rm -f "${BACKEND_JSON}" "${CATALOG_PATCH_YAML}"' EXIT
@@ -416,7 +436,6 @@ jobs:
           ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
           az extension add --name containerapp --upgrade --yes
@@ -437,9 +456,9 @@ jobs:
               --image "${FRONTEND_IMAGE}" \
               --set-env-vars \
                 BACKEND_API_URL="${BACKEND_URL}" \
-                DATABASE_URL="${DATABASE_URL}" \
                 PORT="3000" \
-                NODE_ENV="production"
+                NODE_ENV="production" \
+              --output none
           else
             az containerapp create \
               --name "${FRONTEND_APP}" \
@@ -457,9 +476,9 @@ jobs:
               --memory 1.0Gi \
               --env-vars \
                 BACKEND_API_URL="${BACKEND_URL}" \
-                DATABASE_URL="${DATABASE_URL}" \
                 PORT="3000" \
-                NODE_ENV="production"
+                NODE_ENV="production" \
+              --output none
           fi
 
           FRONTEND_FQDN=$(az containerapp show --name "${FRONTEND_APP}" --resource-group "${RESOURCE_GROUP}" --query properties.configuration.ingress.fqdn -o tsv)

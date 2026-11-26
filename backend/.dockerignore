@@ -18,3 +18,7 @@ storage
 *.nc
 *.nc4
 *.f32
+*.db
+*.db-*
+*.sqlite*
+backend/

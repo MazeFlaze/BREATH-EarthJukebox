@@ -8,7 +8,10 @@
     "start": "cd frontend && npm run start",
     "lint": "cd frontend && npm run lint",
     "typecheck": "cd frontend && npm run typecheck",
-    "sync:catalog": "backend/.venv/bin/python -m backend.scripts.sync_verified_catalog --latest-hours 24 --scientific-only"
+    "test": "cd frontend && npm run test",
+    "test:contracts": "cd frontend && npm run test:contracts",
+    "test:demo": "cd frontend && npm run test:demo",
+    "sync:catalog": "PYTHONPATH=backend/src:backend:. backend/.venv/bin/python -m backend.scripts.sync_verified_catalog --latest-hours 24 --scientific-only"
   },
   "dependencies": {
     "@neon/config": "^1.14.0",

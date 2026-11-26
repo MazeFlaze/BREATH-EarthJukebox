@@ -14,22 +14,18 @@ The sonification subsystem transforms atmospheric physical measurements into aco
 
 ## 2. Shared Types and Signatures
 
-Defined in [src/types/audio.ts](file:///d:/explode/BREATHE-EarthJukebox/src/types/audio.ts):
+Defined in [frontend/src/types/audio.ts](../frontend/src/types/audio.ts) and [frontend/src/types/breathe.ts](../frontend/src/types/breathe.ts):
 
 ### SonificationInput
 ```typescript
 export interface SonificationInput {
-  /** Numeric observation value to sonify */
+  /** Primary metric measurement to map to pitch and density. */
   value: number;
-
-  /** Minimum reference value in current dataset range */
   min: number;
-
-  /** Maximum reference value in current dataset range */
   max: number;
-
-  /** Observation timestamp */
-  timestamp: string;
+  timestamp?: string;
+  label?: string;
+  variable?: string;
 }
 ```
 
@@ -39,17 +35,29 @@ export type PlaybackState =
   | "idle"
   | "playing"
   | "paused"
-  | "stopped";
+  | "stopped"
+  | "error";
 ```
 
-### SonificationConfig
+### SonificationConfig & SonificationMapping
 ```typescript
 export interface SonificationConfig {
-  minFrequencyHz: number;      // Baseline frequency (e.g. 130.81 Hz - C3)
-  maxFrequencyHz: number;      // Peak frequency (e.g. 523.25 Hz - C5)
-  volume: number;              // Master gain (0.0 - 1.0)
+  volume: number;              // Base output gain (0.0 - 1.0)
   waveform: "sine" | "triangle" | "sawtooth" | "square";
-  enableHarmonics: boolean;    // Secondary overtone layer for turbidity
+  minFrequencyHz: number;      // Lower bound of audible scale (Hz)
+  maxFrequencyHz: number;      // Upper bound of audible scale (Hz)
+  enableHarmonics: boolean;    // Secondary harmonic oscillator toggle
+}
+
+export interface SonificationMapping {
+  density: number;             // 0..1 intensity -> rhythmic pulse subdivision
+  brightness: number;          // 0..1 intensity -> lowpass filter cutoff & overtone presence
+  pitchSensitivity: number;    // 0..1 intensity -> scale degree excursion
+  spatialSpread: number;       // 0..1 intensity -> stereo pan width
+  tempo: number;               // BPM (48 - 180)
+  musicalKey: string;          // "A minor" | "C major" | "D minor" | "G major" | "E minor"
+  waveform: OscillatorWaveform;
+  volume: number;
 }
 ```
 
@@ -62,15 +70,17 @@ Given observation value $V \in [V_{\min}, V_{\max}]$:
 
 $$N = \frac{\text{clamp}(V, V_{\min}, V_{\max}) - V_{\min}}{V_{\max} - V_{\min}}$$
 
-### Target Fundamental Frequency ($f_0$)
-Linear acoustic mapping maps $N \in [0, 1]$ across the musical frequency spectrum:
-
-$$f_0 = f_{\min} + N \cdot (f_{\max} - f_{\min})$$
-
-*Default Configuration:* $f_{\min} = 130.81\text{ Hz}$ ($\text{C}_3$), $f_{\max} = 523.25\text{ Hz}$ ($\text{C}_5$).
-
-### Secondary Harmonic Overtone ($f_{\text{harmonic}}$)
-When `enableHarmonics = true`, a secondary triangle oscillator generates an overtone at a musical interval (Perfect Fifth, $1.5 \times f_0$) with gain scaled to turbidity ($0.3 \times \text{masterGain}$), representing diffuse solar scattering in high-aerosol conditions.
+### Musical Scale Quantization & Sequencer Matrix (`sonificationService.ts`)
+1. **16-Step Composition Sequencer (`playComposition` / `computeScheduleMatrix`):**
+   - Atmospheric series are interpolated across 16 steps (`STEPS = 16`) and mapped onto a $3 \times 16$ velocity matrix (`[rowPrimary, rowTimbre, rowDelta]`).
+   - Normalized concentration $N \in [0, 1]$ and `pitchSensitivity` select a musical scale degree from `KEY_SCALES[musicalKey]`.
+   - `brightness` modulates the master lowpass `BiquadFilterNode` cutoff ($420 + 3600 \cdot \text{brightness} + 900 \cdot \text{timbreVel}\text{ Hz}$), while `spatialSpread` drives alternating stereo pan.
+   - When `enableHarmonics = true` and temporal gradient `deltaVel > 0.24`, a secondary triangle oscillator adds an upper fifth harmonic shimmer ($1.5 \times f_{\text{scale}}$).
+2. **2D Spatial Scan Polyphonic Chimes (`triggerSpatialScanColumn`):**
+   - Vertical latitude bands map bottom-to-top onto a 16-note extended scale (`getExtendedScaleFrequencies`), while horizontal sweep progress drives stereo panning and live analyser visual frames.
+3. **Scientific Session AudioWorklet Renderer (`GeosCfStreamAudio` & `/api/v1/scientific/*`):**
+   - Consumes backend-prepared `breathe-session-plan-v1` feature arrays (`mean`, `p90`, `spread`, `coverage`, `contrast`, `contextGradient`, `contextCurvature`, `stepWindows`) using continuous `detail-continuous-log99-v1` normalization in an `AudioWorkletNode` (`/audio/geos-cf-stream.worklet.mjs`).
+   - Borrows the shared `AudioContext` from `sonificationService.useScientificRenderer(stopCallback)` on every `play()` call so standard sequencer playback and Scientific Session worklet rendering never output simultaneously.
 
 ---
 

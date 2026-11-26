@@ -28,16 +28,18 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
 
 | Model | Fields | Source File |
 | :--- | :--- | :--- |
-| `Observation` / `ObservationSchema` | `id`, `timestamp`, `imageUrl`, `value`, `unit`, `variable`, `description`, `isMock`, `coordinates { lat, lon, regionName }`, `provenance { satellite, instrument, processingLevel, citationUrl }` | `backend/src/api/schemas/observation_schema.py`, `frontend/src/types/observation.ts` |
+| `Observation` / `ObservationSchema` | `id`, `timestamp`, `imageUrl`, `offlineImageUrl?`, `value`, `unit`, `variable`, `description`, `isMock`, `coordinates { lat, lon, regionName }`, `provenance { satellite, instrument, processingLevel, citationUrl }` | `backend/src/api/schemas/observation_schema.py`, `frontend/src/types/observation.ts` |
 | `Dataset` / `DatasetSchema` | `id`, `title`, `source`, `sourceUrl`, `variable`, `unit`, `description`, `observations[]`, `isMock`, `range { min, max }` | `backend/src/api/schemas/observation_schema.py`, `frontend/src/types/dataset.ts` |
 
-### B. Dataset Metadata, Availability & Locations (`dataset_metadata_schema.py` ↔ `backendApi.ts`)
+### B. Dataset Metadata, Availability, Auto-Sync & Locations (`dataset_metadata_schema.py` ↔ `backendApi.ts`)
 
 | Schema | Key Fields | Purpose |
 | :--- | :--- | :--- |
 | `DatasetSummary` | `id`, `title`, `provider`, `product`, `version`, `dataType`, `temporalResolution`, `spatialResolution`, `isMock` | Catalog of live (`geos-cf-v2-aqc`) and prototype datasets |
-| `VariableMeta` | `variable`, `name`, `unit`, `displayUnit`, `description`, `type` | Unit & physical meaning lookup |
-| `DatasetAvailability` | `datasetId`, `availableTimes: string[]`, `timeRange: { start, end }`, `totalGranules: number` | Active ingested/cached UTC timestamps discovered from backend storage |
+| `VariableMeta` | `variable`, `name`, `unit`, `displayUnit`, `description`, `type` | Unit & physical meaning lookup (`displayUnit: "ppbv"` for trace gases) |
+| `DatasetAvailability` | `datasetId`, `availableTimes: string[]`, `timeRange: { start, end }`, `totalGranules: number` | Active ingested/cached UTC timestamps discovered from backend storage (`NASA_ARCHIVE_ROOT` + `DATA_STORAGE_ROOT`) |
+| `DatasetSyncRequest` | `latestHours?`, `stepHours?`, `scientificOnly?`, `background?` | Parameters for on-demand or background NASA GEOS-CF v2 live synchronization |
+| `DatasetSyncStatus` | `datasetId`, `state ("idle" \| "probing" \| "downloading" \| "indexing" \| "completed" \| "error")`, `progressCompleted`, `progressTotal`, `latestTimestampUtc`, `availableTimes`, `lastSyncedAt`, `lastError`, `ingestedCount`, `skippedCount` | Real-time telemetry for the Unified NASA Auto-Sync pipeline |
 | `LocationItem` | `id`, `name`, `lat`, `lon`, `region`, `isPreset` | Global preset stations & saved spatial anchors |
 
 ### C. Spatial, Temporal & Region Jukebox (`jukebox_schema.py` ↔ `geosCfRaster.ts` / `backendApi.ts`)
@@ -46,20 +48,21 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
 | :--- | :--- | :--- |
 | `SpatialJukeboxRequest` | `datasetId`, `timestamp`, `variable`, `locations[]`, `normalizationMethod` | Spatial scan across ordered cities/points at one timestamp |
 | `TemporalJukeboxQuery` | Query params: `dataset_id`, `lat`, `lon`, `variable`, `start`, `end`, `interval`, `normalization_method`, `offline_only` | Single-location diurnal time series (`GET /api/v1/jukebox/temporal`) |
-| `JukeboxResponse` | `mode ("spatial" \| "temporal")`, `datasetId`, `variable`, `unit`, `displayUnit`, `dataType`, `isMock`, `normalization`, `points[]`, `provenance` | Playlist points with `value`, `displayValue`, `normalizedValue [0..1]`, `quality` |
-| `RegionJukeboxRequest` | `datasetId`, `timestamp`, `variable`, `bounds { latMin, latMax, lonMin, lonMax }`, `polygon?`, `polygons?`, `includeSeries`, `seriesStepHours`, `normalizationMethod` | Single-ROI drag-box / country border / MultiPolygon spatial aggregation |
-| `RegionJukeboxResponse` | `mode ("region")`, `maskMode ("bounds" \| "polygon")`, `variable`, `displayUnit`, `isMock`, `summary { min, mean, p90, max, display*, normalized*, validCount, totalCount, snappedToNearest, tierRatios }`, `series?`, `seriesTimestamps?`, `provenance` | Powers Explore/Studio `RegionStats` & diurnal audio curve (`series`) |
+| `JukeboxResponse` | `mode ("spatial" \| "temporal")`, `datasetId`, `variable`, `unit`, `displayUnit`, `dataType`, `isMock`, `normalization`, `points[]`, `provenance { provider, sourceUrl, productVersion, spatialResolution, temporalResolution, sourceName? }` | Playlist points with `value`, `displayValue`, `displayUnit`, `normalizedValue [0..1]`, `requestedCoordinates`, `gridCoordinates`, `quality` |
+| `RegionJukeboxRequest` | `datasetId`, `timestamp`, `variable`, `bounds { latMin, latMax, lonMin, lonMax }`, `center?`, `deltaDeg?`, `polygon?`, `polygons?`, `includeSeries`, `seriesStepHours`, `normalizationMethod` | Single-ROI drag-box / country border / MultiPolygon spatial aggregation |
+| `RegionJukeboxResponse` | `mode ("region")`, `maskMode ("bounds" \| "polygon")`, `datasetId`, `variable`, `timestamp`, `unit`, `displayUnit`, `dataType`, `isMock`, `bounds`, `normalization`, `summary { min, mean, p90, max, display*, normalized*, validCount, missingCount, totalCount, snappedToNearest, tierRatios }`, `series?`, `seriesTimestamps?`, `provenance` | Powers Explore/Studio `RegionStats` & diurnal audio curve (`series`) |
 
 ---
 
-## 3. Atmospheric Variables & Unit Calibration (`geos_cf.py` & `render_geos_cf_maps.py`)
+## 3. Atmospheric Variables & Unit Calibration (`geos_cf.py`, `observation_normalizer.py` & `render_geos_cf_maps.py`)
 
 | Variable Code | Display Name | Native Unit | Display Unit (`factor`) | Colormap Calibration `[vmin, vmax]` |
 | :--- | :--- | :--- | :--- | :--- |
 | `PM25_RH35` | Surface Particulate Matter (≤ 2.5 µm, RH 35%) | `ug m-3` | `µg/m³` (`× 1`) | `inferno` `[0.0, 150.0]` |
+| `PM10_RH35` | Surface Coarse Particulate Matter (≤ 10 µm, RH 35%) | `ug m-3` | `µg/m³` (`× 1`) | `[0.0, 500.0]` (Jukebox & Scientific Session) |
 | `NO2` | Nitrogen Dioxide (`NO2`) | `mol mol-1` | `ppbv` (`× 1e9`) | `magma` `[0.0, 45.0]` |
 | `O3` | Tropospheric Ozone (`O3`) | `mol mol-1` | `ppbv` (`× 1e9`) | `viridis` `[10.0, 50.0]` |
-| `CO` | Carbon Monoxide (`CO`) | `mol mol-1` | `ppbv` (`× 1e9`) | `cividis` `[50.0, 600.0]` |
+| `CO` | Carbon Monoxide (`CO`) | `mol mol-1` | `ppbv` (`× 1e9`) *(Jukebox/Maps)*; `ppmv` (`× 1e6`) *(Scientific Session `/api/v1/scientific/*`)* | `cividis` `[50.0, 600.0]` (`ppbv`) |
 | `SO2` | Sulfur Dioxide (`SO2`) | `mol mol-1` | `ppbv` (`× 1e9`) | `plasma` `[0.0, 25.0]` |
 | `AOD` *(independent)* | Aerosol Optical Depth (550 nm) | `dimensionless` | `dimensionless` (`× 1`) | Never substituted for `PM25_RH35` |
 
@@ -70,15 +73,21 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
 | Method & Path | Request / Query | Response Model | Frontend Consumer |
 | :--- | :--- | :--- | :--- |
 | `GET /api/v1/health` | — | `BackendHealthStatus` (`status`, `dataset_loaded`, `observations_count`, `active_variable`) | `BreatheContext.tsx` (`checkBackendHealth`) |
-| `GET /api/v1/datasets` | — | `List[DatasetSummary]` | API discovery / OpenAPI |
-| `GET /api/v1/datasets/{dataset_id}/variables` | `dataset_id` | `List[VariableMeta]` | Metadata inspection |
+| `GET /api/v1/datasets` | — | `List[DatasetSummary]` | `backendApi.ts` (`fetchDatasets`) |
+| `GET /api/v1/datasets/{dataset_id}/variables` | `dataset_id` | `List[VariableMeta]` | `backendApi.ts` (`fetchDatasetVariables`) |
 | `GET /api/v1/datasets/{dataset_id}/availability` | `dataset_id` | `DatasetAvailability` | `BreatheContext.tsx` (`fetchDatasetAvailability`) |
+| `POST /api/v1/datasets/{dataset_id}/sync` | `DatasetSyncRequest` (`latestHours`, `stepHours`, `scientificOnly`, `background`) | `DatasetSyncStatus` | `BreatheContext.tsx` (`syncNasaData`) / `backendApi.ts` (`triggerDatasetSync`) |
+| `GET /api/v1/datasets/{dataset_id}/sync/status` | `dataset_id` | `DatasetSyncStatus` | `BreatheContext.tsx` (`syncNasaData`) / `backendApi.ts` (`fetchDatasetSyncStatus`) |
 | `GET /api/v1/locations` | — | `List[LocationItem]` | `BreatheContext.tsx` (`fetchBackendLocations`) |
-| `POST /api/v1/jukebox/spatial` | `SpatialJukeboxRequest` | `JukeboxResponse` (`mode="spatial"`) | Multi-city spatial scan |
+| `POST /api/v1/jukebox/spatial` | `SpatialJukeboxRequest` | `JukeboxResponse` (`mode="spatial"`) | `backendApi.ts` (`fetchSpatialJukebox`) |
 | `GET /api/v1/jukebox/temporal` | `lat`, `lon`, `variable`, `start`, `end`, `interval` | `JukeboxResponse` (`mode="temporal"`) | `geosCfRaster.ts` (`samplePointSeries`) for Learning Lab |
 | `POST /api/v1/jukebox/region` | `RegionJukeboxRequest` | `RegionJukeboxResponse` | `geosCfRaster.ts` (`fetchBackendRegionStats`, `samplePolygonSeries`) |
-| `GET /api/v1/observations/air-quality` | — | `DatasetSchema` | `dataService.ts` (`getDataset`) |
+| `GET /api/v1/observations/air-quality` | — | `DatasetSchema` (prefers verified `geos_cf_offline_maps.json` when available) | `dataService.ts` (`getDataset`) |
 | `GET /api/v1/observations/aod` | — | `DatasetSchema` | `dataService.ts` AOD fallback |
+| `GET /api/v1/scientific/catalog` | — | `GeosCfCatalog` (`geos-cf-local-catalog-v1`) | `scientificSession.ts` (`scientificCatalog`) |
+| `POST /api/v1/scientific/sessions` | `SessionRequest` (`breathe-session-request-v1`) | `SessionPlan` (`breathe-session-plan-v1`) | `scientificSession.ts` (`prepareScientificSession`) |
+| `POST /api/v1/scientific/frames` | `FrameRequest` | `FrameView` (`breathe-frame-view-v1`) | `scientificSession.ts` (`scientificFrame`) |
+| `GET /api/v1/scientific/sessions/{id}/views/{slot}` | `id`, `slot` | `FrameView` (`breathe-frame-view-v1`) | Convenience view endpoint (410 after expiry) |
 
 ---
 

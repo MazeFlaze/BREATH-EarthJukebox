@@ -105,6 +105,17 @@ az containerapp env storage set \
 
 # 6. Deploy Backend Container App (Scale-to-Zero: min-replicas 0)
 echo "Deploying Backend Container App (${BACKEND_APP_NAME})..."
+BACKEND_SECRET_ARGS=()
+BACKEND_DB_ENV_ARGS=()
+if [ -n "${DATABASE_URL}" ]; then
+    BACKEND_SECRET_ARGS+=("database-url=${DATABASE_URL}")
+    BACKEND_DB_ENV_ARGS+=("DATABASE_URL=secretref:database-url")
+fi
+if [ -n "${DATABASE_URL_UNPOOLED}" ]; then
+    BACKEND_SECRET_ARGS+=("database-url-unpooled=${DATABASE_URL_UNPOOLED}")
+    BACKEND_DB_ENV_ARGS+=("DATABASE_URL_UNPOOLED=secretref:database-url-unpooled")
+fi
+
 az containerapp create \
     --name "${BACKEND_APP_NAME}" \
     --resource-group "${RESOURCE_GROUP}" \
@@ -119,16 +130,17 @@ az containerapp create \
     --max-replicas 2 \
     --cpu 0.5 \
     --memory 1.0Gi \
+    ${BACKEND_SECRET_ARGS:+--secrets "${BACKEND_SECRET_ARGS[@]}"} \
     --env-vars \
         HOST="0.0.0.0" \
         PORT="8000" \
         ENVIRONMENT="production" \
         DEBUG="False" \
         GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
-        DATABASE_URL="${DATABASE_URL}" \
-        DATABASE_URL_UNPOOLED="${DATABASE_URL_UNPOOLED}" \
-    --output table
+        ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
+    --output none
 
+umask 077
 CATALOG_PATCH_YAML=$(mktemp /tmp/breathe-backend-mount-XXXXXX.yaml)
 trap 'rm -f "${CATALOG_PATCH_YAML}"' EXIT
 az containerapp show --name "${BACKEND_APP_NAME}" --resource-group "${RESOURCE_GROUP}" -o json | python3 -c '
@@ -180,10 +192,8 @@ az containerapp create \
     --env-vars \
         NODE_ENV="production" \
         PORT="3000" \
-        NEXT_PUBLIC_API_URL="${BACKEND_URL}" \
-        DATABASE_URL="${DATABASE_URL}" \
-        DATABASE_URL_UNPOOLED="${DATABASE_URL_UNPOOLED}" \
-    --output table
+        BACKEND_API_URL="${BACKEND_URL}" \
+    --output none
 
 FRONTEND_FQDN=$(az containerapp show --name "${FRONTEND_APP_NAME}" --resource-group "${RESOURCE_GROUP}" --query "properties.configuration.ingress.fqdn" -o tsv)
 FRONTEND_URL="https://${FRONTEND_FQDN}"
@@ -195,7 +205,7 @@ az containerapp update \
     --resource-group "${RESOURCE_GROUP}" \
     --set-env-vars \
         CORS_ORIGINS="[\"${FRONTEND_URL}\",\"http://localhost:3000\"]" \
-    --output table
+    --output none
 
 echo ""
 echo "=========================================================="
