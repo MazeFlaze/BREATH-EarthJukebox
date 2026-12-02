@@ -253,6 +253,8 @@ export interface DatasetSyncStatus {
   lastError: string | null;
   ingestedCount?: number;
   skippedCount?: number;
+  syncMode?: "catalog_readonly" | "local_write";
+  catalogGeneratedAt?: string | null;
 }
 
 export interface BackendDatasetMeta {
@@ -317,7 +319,7 @@ export async function triggerDatasetSync(
     {
       latestHours: options.latestHours ?? 8,
       stepHours: options.stepHours ?? 3,
-      scientificOnly: options.scientificOnly ?? false,
+      scientificOnly: options.scientificOnly ?? true,
       background: options.background ?? true,
     },
     timeoutMs

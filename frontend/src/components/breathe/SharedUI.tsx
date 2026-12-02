@@ -302,6 +302,7 @@ export function DataBadge({
 
 export function NasaLiveSyncControl({ compact = false }: { compact?: boolean }) {
   const { nasaSyncStatus, isSyncingNasa, syncNasaData, availableTimestamps } = useBreathe();
+  const isReadonlyCatalog = nasaSyncStatus?.syncMode === "catalog_readonly";
 
   const statusText = useMemo(() => {
     if (isSyncingNasa || (nasaSyncStatus && ["probing", "downloading", "indexing"].includes(nasaSyncStatus.state))) {
@@ -322,21 +323,30 @@ export function NasaLiveSyncControl({ compact = false }: { compact?: boolean }) 
       nasaSyncStatus?.latestTimestampUtc ??
       availableTimestamps[availableTimestamps.length - 1] ??
       null;
+    if (isReadonlyCatalog) {
+      return latest ? `Refresh NASA · ${formatUtc(latest)}` : "Refresh NASA";
+    }
     if (nasaSyncStatus?.state === "completed" && latest) {
       return `Synced · ${formatUtc(latest)}`;
     }
     return "Sync NASA Live";
-  }, [isSyncingNasa, nasaSyncStatus, availableTimestamps]);
+  }, [isReadonlyCatalog, isSyncingNasa, nasaSyncStatus, availableTimestamps]);
 
   const titleText = useMemo(() => {
     if (nasaSyncStatus?.lastError) {
       return `Last sync notice: ${nasaSyncStatus.lastError}. Click to retry NASA GEOS-CF v2 live sync.`;
     }
+    if (isReadonlyCatalog) {
+      const latestDesc = nasaSyncStatus?.latestTimestampUtc
+        ? ` Latest snapshot: ${formatUtc(nasaSyncStatus.latestTimestampUtc)}.`
+        : "";
+      return `Auto-synced every 12h from NASA GMAO GEOS-CF v2 (48h rolling catalog).${latestDesc} Click to refresh latest snapshots.`;
+    }
     if (nasaSyncStatus?.latestTimestampUtc) {
       return `Latest verified NASA GEOS-CF v2 granule: ${formatUtc(nasaSyncStatus.latestTimestampUtc)}. Click to check for newer granules.`;
     }
     return "Probe NASA NCCS DataShare for the latest verified GEOS-CF v2 granules and refresh timeline";
-  }, [nasaSyncStatus]);
+  }, [isReadonlyCatalog, nasaSyncStatus]);
 
   return (
     <button
