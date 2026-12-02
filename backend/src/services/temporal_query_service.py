@@ -22,6 +22,7 @@ from ..repositories.dataset_repository import DatasetRepository
 from ..repositories.observation_repository import ObservationRepository
 from ..utils.logger import logger
 from ..utils.storage import get_portable_storage_path, resolve_asset_path
+from .catalog_grid_service import catalog_grid_service
 from .jukebox_helpers import (
     SUPPORTED_TEMPORAL_INTERVALS,
     build_normalization_meta,
@@ -265,6 +266,85 @@ class TemporalQueryService:
                             quality=pt_dict["quality"],
                         )
                     )
+                continue
+
+            # Mounted verified catalog lookup before optional remote OPeNDAP
+            catalog_res = catalog_grid_service.open_as_xarray_dataset(iso_time, [variable])
+            if catalog_res is not None:
+                ds_cat, catalog_entry = catalog_res
+                with ds_cat:
+                    try:
+                        pt_dict = NetCDFProcessor.extract_point_value(ds_cat, variable, lat, lon, timestamp=py_dt)
+                    except KeyError as ke:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Variable '{variable}' is not available in catalog for '{iso_time}': {ke}",
+                        ) from ke
+
+                val = pt_dict["value"]
+                raw_unit = pt_dict["unit"] or var_info["unit"]
+                norm_val, disp_val, disp_unit = normalize_and_convert(
+                    variable, val, normalization_method, raw_unit
+                )
+                resolved_display_unit = disp_unit
+
+                try:
+                    source = DatasetRepository.get_source(db, dataset_id)
+                    if not source:
+                        DatasetRepository.upsert_source(
+                            db=db,
+                            source_id=meta["datasetId"],
+                            provider=meta["provider"],
+                            product=meta["product"],
+                            product_version=meta["productVersion"],
+                            data_type=meta["dataType"],
+                            temporal_resolution=meta["temporalResolution"],
+                            spatial_resolution=meta["spatialResolution"],
+                            source_url=meta["sourceUrl"],
+                        )
+                    asset_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{dataset_id}:{catalog_entry.filename}"))
+                    asset = DatasetRepository.get_asset(db, asset_id)
+                    if not asset:
+                        asset = DatasetRepository.register_asset(
+                            db=db,
+                            asset_id=asset_id,
+                            dataset_source_id=dataset_id,
+                            original_filename=catalog_entry.filename,
+                            storage_path=f"catalog:{catalog_entry.id}",
+                            checksum_sha256=catalog_entry.id,
+                            time_start=py_dt,
+                            time_end=py_dt,
+                        )
+                    ObservationRepository.upsert_sample(
+                        db=db,
+                        dataset_source_id=dataset_id,
+                        dataset_asset_id=asset.id,
+                        grid_lat=pt_dict["grid_coordinates"]["lat"],
+                        grid_lon=pt_dict["grid_coordinates"]["lon"],
+                        timestamp_utc=py_dt,
+                        variable=variable,
+                        value=val,
+                        unit=raw_unit,
+                        quality_status=pt_dict["quality"],
+                    )
+                except Exception as e:
+                    db.rollback()
+                    logger.warning(f"Could not persist catalog temporal sample to DB: {e}")
+
+                points.append(
+                    JukeboxPoint(
+                        order=order_idx,
+                        locationId=None,
+                        timestamp=iso_time,
+                        requestedCoordinates=CoordinatePair(**pt_dict["requested_coordinates"]),
+                        gridCoordinates=CoordinatePair(**pt_dict["grid_coordinates"]),
+                        value=val,
+                        normalizedValue=norm_val,
+                        displayValue=disp_val,
+                        displayUnit=disp_unit,
+                        quality=pt_dict["quality"],
+                    )
+                )
                 continue
 
             # Remote OPeNDAP lookup only if not forced offline
