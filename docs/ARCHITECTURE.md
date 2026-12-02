@@ -125,8 +125,10 @@ BREATHE-EarthJukebox/
 1. **Same-Origin Next.js Runtime Proxy (`/api/v1/[...path]/route.ts`):**
    - Browser clients default to relative `/api/v1/...` requests when `NEXT_PUBLIC_BACKEND_URL` is unset.
    - The Next.js server forwards `/api/v1/*` at runtime to `BACKEND_API_URL` (`http://backend:8000` in Docker Compose, `https://<backend-fqdn>` on Azure Container Apps, or `http://localhost:8000` in local dev).
-2. **Live NASA Auto-Sync & Dynamic Timeline (`NasaAutoSyncService` ↔ `BreatheContext.tsx`):**
-   - Users can trigger `POST /api/v1/datasets/geos-cf-v2-aqc/sync` from the UI (**"Sync NASA Live"**) or enable periodic background syncing via `NASA_AUTO_SYNC_ENABLED=true`.
+2. **Live NASA Auto-Sync & Dynamic Timeline (`CatalogGridService` & `NasaAutoSyncService` ↔ `BreatheContext.tsx`):**
+   - On production Azure Container Apps (`NASA_SYNC_MODE=catalog_readonly`), a scheduled GitHub Actions workflow (`sync-verified-catalog.yml`, cron every 12h UTC) probes NASA NCCS DataShare for the newest 24h `:30Z` granules, merges into a **48h rolling catalog** on the ReadOnly Azure File Share (`GEOS_CF_CATALOG_ROOT`), and syncs 15-day preset city samples to Neon PostgreSQL.
+   - `CatalogGridService` exposes SHA-256-verified `native-*.f32` grids directly to `/api/v1/datasets/{id}/availability` and `/api/v1/jukebox/{region,spatial,temporal}` so live backend queries succeed with zero local `.nc4` files.
+   - Users can trigger `POST /api/v1/datasets/geos-cf-v2-aqc/sync` (**"Sync NASA Live"** locally or **"Refresh NASA"** in `catalog_readonly` production mode to refresh the mounted `index.json` and invalidate caches).
    - `BreatheContext` polls `GET /api/v1/datasets/geos-cf-v2-aqc/sync/status` and binds `availableTimestamps` from `GET /api/v1/datasets/geos-cf-v2-aqc/availability` to the active timeline.
 3. **Offline Fallback & Circuit Breaker (`geosCfRaster.ts` & `dataService.ts`):**
    - `fetchBackendRegionStats`, `samplePolygonSeries`, and `samplePointSeries` query `/api/v1/jukebox/region` and `/api/v1/jukebox/temporal` first. On network failure or timeout, a 30-second circuit breaker activates and seamlessly samples the committed 1920×1080 equirectangular GEOS-CF v2 PNGs (`frontend/public/images/geos-cf/*.png`).

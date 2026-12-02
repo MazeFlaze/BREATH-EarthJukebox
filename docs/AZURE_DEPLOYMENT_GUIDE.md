@@ -117,7 +117,17 @@ docker compose up --build
 
 ---
 
-## 5. Danh Mục Các File Đã Tạo / Cập Nhật
+## 5. Tự Động Đồng Bộ Dữ Liệu NASA GEOS-CF v2 (Cron 12h / 48h Azure / 15d Neon)
+
+- Workflow [`.github/workflows/sync-verified-catalog.yml`](../.github/workflows/sync-verified-catalog.yml) chạy tự động **12 tiếng/lần** (`15 */12 * * *` UTC) và hỗ trợ chạy tay (`workflow_dispatch`):
+  1. Kiểm tra Smart Delta bằng HTTP `HEAD` tới NASA NCCS DataShare; nếu không có giờ mới hơn `index.json` trên Azure File Share thì thoát sớm (<30s).
+  2. Tải tối đa **24 giờ gần nhất** chưa có trên remote, xuất lưới khoa học (`--scientific-only`), gộp vào `index.json` hiện có và giữ cửa sổ trượt **48 giờ gần nhất** (~1.2 GB / quota 10 GiB của Azure File Share), sau đó mới xóa các thư mục `<sha256>` cũ hơn 48h.
+  3. Khi secret `DATABASE_URL` được cấu hình, đồng bộ mẫu của 10 thành phố preset vào Neon PostgreSQL và dọn bản ghi cũ hơn **15 ngày** để luôn nằm gọn trong Free Tier 0.5 GiB.
+  4. Container `breathe-backend` chạy với `NASA_SYNC_MODE=catalog_readonly` và `NASA_AUTO_SYNC_ENABLED=False`, đọc trực tiếp từ Azure File Share ReadOnly qua `CatalogGridService` mà không tải file vào ephemeral disk.
+
+---
+
+## 6. Danh Mục Các File Đã Tạo / Cập Nhật
 
 1. [`frontend/Dockerfile`](../frontend/Dockerfile): Multi-stage build Node.js 20 Alpine với Next.js Standalone và user bảo mật `nextjs:nodejs` (UID 1001).
 2. [`frontend/.dockerignore`](../frontend/.dockerignore): Bỏ qua `node_modules`, `.next`, cache.

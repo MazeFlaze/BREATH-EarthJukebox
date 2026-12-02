@@ -37,9 +37,9 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
 | :--- | :--- | :--- |
 | `DatasetSummary` | `id`, `title`, `provider`, `product`, `version`, `dataType`, `temporalResolution`, `spatialResolution`, `isMock` | Catalog of live (`geos-cf-v2-aqc`) and prototype datasets |
 | `VariableMeta` | `variable`, `name`, `unit`, `displayUnit`, `description`, `type` | Unit & physical meaning lookup (`displayUnit: "ppbv"` for trace gases) |
-| `DatasetAvailability` | `datasetId`, `availableTimes: string[]`, `timeRange: { start, end }`, `totalGranules: number` | Active ingested/cached UTC timestamps discovered from backend storage (`NASA_ARCHIVE_ROOT` + `DATA_STORAGE_ROOT`) |
-| `DatasetSyncRequest` | `latestHours?`, `stepHours?`, `scientificOnly?`, `background?` | Parameters for on-demand or background NASA GEOS-CF v2 live synchronization |
-| `DatasetSyncStatus` | `datasetId`, `state ("idle" \| "probing" \| "downloading" \| "indexing" \| "completed" \| "error")`, `progressCompleted`, `progressTotal`, `latestTimestampUtc`, `availableTimes`, `lastSyncedAt`, `lastError`, `ingestedCount`, `skippedCount` | Real-time telemetry for the Unified NASA Auto-Sync pipeline |
+| `DatasetAvailability` | `datasetId`, `availableTimes: string[]`, `timeRange: { start, end }`, `totalGranules: number` | Active UTC timestamps merged from mounted verified catalog (`GEOS_CF_CATALOG_ROOT`) and local storage (`NASA_ARCHIVE_ROOT` + `DATA_STORAGE_ROOT`) |
+| `DatasetSyncRequest` | `latestHours?`, `stepHours?`, `scientificOnly?`, `background?` | Parameters for on-demand local sync (`local_write`) or read-only catalog refresh (`catalog_readonly`) |
+| `DatasetSyncStatus` | `datasetId`, `state ("idle" \| "probing" \| "downloading" \| "indexing" \| "completed" \| "error")`, `progressCompleted`, `progressTotal`, `latestTimestampUtc`, `availableTimes`, `lastSyncedAt`, `lastError`, `ingestedCount`, `skippedCount`, `syncMode?`, `catalogGeneratedAt?` | Real-time telemetry for NASA catalog status & Auto-Sync |
 | `LocationItem` | `id`, `name`, `lat`, `lon`, `region`, `isPreset` | Global preset stations & saved spatial anchors |
 
 ### C. Spatial, Temporal & Region Jukebox (`jukebox_schema.py` ↔ `geosCfRaster.ts` / `backendApi.ts`)
