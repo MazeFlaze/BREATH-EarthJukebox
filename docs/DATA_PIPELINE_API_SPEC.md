@@ -241,12 +241,13 @@ Returns all active datasets with explicit `isMock` tags:
 Returns variable schema, source physical unit (`unit`), and display representation (`displayUnit`, e.g. `"µg/m³"` for particulate matter and `"ppbv"` for trace gases).
 
 ### C. Check Availability (`GET /api/v1/datasets/{dataset_id}/availability`)
-Returns list of available UTC timestamps (`availableTimes`) discovered across `NASA_ARCHIVE_ROOT` and `DATA_STORAGE_ROOT`, `timeRange`, and `totalGranules`.
+Returns list of available UTC timestamps (`availableTimes`) merged across the mounted verified catalog (`GEOS_CF_CATALOG_ROOT`), `NASA_ARCHIVE_ROOT`, and `DATA_STORAGE_ROOT`, plus `timeRange` and `totalGranules`.
 
 ### D. Trigger NASA Live Auto-Sync (`POST /api/v1/datasets/{dataset_id}/sync`) & Sync Status (`GET /api/v1/datasets/{dataset_id}/sync/status`)
 - **`POST /api/v1/datasets/{dataset_id}/sync`**:
   - Request body (`DatasetSyncRequest`, optional): `{ "latestHours": 8, "stepHours": 3, "scientificOnly": true, "background": true }`.
-  - Probes backward from `latest_midpoint_utc()` on NASA NCCS DataShare (up to 72 hours), downloads missing verified GEOS-CF v2 granules into `NASA_ARCHIVE_ROOT`, ingests metadata/samples into the database, exports the scientific web catalog (`detail.json` / `snapshot.json`), invalidates the in-memory cache, and prunes old granules beyond `MAX_RAW_FILES_TO_KEEP`.
+  - **`catalog_readonly` mode (Production Azure Container Apps):** Safely invalidates in-memory caches and re-reads the ReadOnly mounted `GEOS_CF_CATALOG_ROOT/index.json` (which is kept fresh every 12h via GitHub Actions with a 24h fetch / 48h rolling Azure Files retention window and 15-day Neon DB preset retention) without downloading `.nc4` files onto ephemeral container disks.
+  - **`local_write` mode (Local Dev):** Probes backward from `latest_midpoint_utc()` on NASA NCCS DataShare (up to 72 hours), downloads missing verified GEOS-CF v2 granules into `NASA_ARCHIVE_ROOT`, ingests metadata/samples into the database, exports the scientific web catalog (`detail.json` / `native-*.f32`), invalidates the in-memory cache, and prunes old granules beyond `MAX_RAW_FILES_TO_KEEP`.
 - **`GET /api/v1/datasets/{dataset_id}/sync/status`**:
   - Returns `DatasetSyncStatus`:
     ```json
@@ -260,7 +261,9 @@ Returns list of available UTC timestamps (`availableTimes`) discovered across `N
       "lastSyncedAt": "2026-11-15T22:00:00Z",
       "lastError": null,
       "ingestedCount": 8,
-      "skippedCount": 0
+      "skippedCount": 0,
+      "syncMode": "catalog_readonly",
+      "catalogGeneratedAt": "2026-11-15T22:00:00Z"
     }
     ```
 
