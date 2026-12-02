@@ -266,3 +266,41 @@ def test_fetch_granule_404_fails_fast_without_retry(tmp_path: Path, monkeypatch:
 
     assert attempts == 1
     assert slept == []
+
+
+def test_get_status_while_active_skips_disk_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        from backend.src.services.catalog_grid_service import catalog_grid_service
+    except ImportError:
+        from src.services.catalog_grid_service import catalog_grid_service
+
+    monkeypatch.setattr(settings, "NASA_SYNC_MODE", "local_write")
+    service = NasaAutoSyncService()
+    service._state = "downloading"
+    service._progress_completed = 5
+    service._progress_total = 8
+    service._latest_timestamp_utc = "2026-12-01T08:30:00Z"
+    service._cached_available_times = ["2026-12-01T05:30:00Z", "2026-12-01T08:30:00Z"]
+    service._cached_catalog_generated_at = "2026-12-01T09:00:00Z"
+
+    monkeypatch.setattr(
+        GEOSCFProvider,
+        "list_available_times",
+        MagicMock(side_effect=AssertionError("get_status must not scan disk while active")),
+    )
+    monkeypatch.setattr(
+        catalog_grid_service,
+        "get_catalog_meta",
+        MagicMock(side_effect=AssertionError("get_status must not read catalog meta while active")),
+    )
+
+    for active_state in ("probing", "downloading", "indexing"):
+        service._state = active_state
+        status = service.get_status()
+        assert status.state == active_state
+        assert status.progressCompleted == 5
+        assert status.progressTotal == 8
+        assert status.latestTimestampUtc == "2026-12-01T08:30:00Z"
+        assert status.availableTimes == ["2026-12-01T05:30:00Z", "2026-12-01T08:30:00Z"]
+        assert status.catalogGeneratedAt == "2026-12-01T09:00:00Z"
+        assert status.syncMode == "local_write"
