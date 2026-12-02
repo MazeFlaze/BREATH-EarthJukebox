@@ -494,3 +494,228 @@ def test_sync_restores_previous_index_when_export_produces_zero_ready(tmp_path, 
     assert exc.value.code == 1
     assert existing_index.read_bytes() == existing_bytes
     assert stale_dir.is_dir()
+
+
+def test_smart_delta_probe_and_skip_if_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    cli = _import_sync_cli(monkeypatch)
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir()
+    end_utc = datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc)
+    latest_published = end_utc - timedelta(hours=2)  # 10:30Z
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD" and latest_published.strftime("%Y%m%d_%H%Mz") in str(request.url):
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    _patch_provider_http(monkeypatch, cli, handler)
+
+    remote_index = tmp_path / "remote-index.json"
+    entries = []
+    for i in range(24):
+        ts = (latest_published - timedelta(hours=23 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entries.append(
+            CatalogEntry(
+                id=f"{i:064x}",
+                filename=f"GEOS.cf.ana.aqc_tavg_1hr_glo_L1440x721_slv.{i}.nc4",
+                timestamp_utc=ts,
+                sha256=f"{i:064x}",
+                size_bytes=100,
+                status="ready",
+                provenance="download_receipt",
+            )
+        )
+    remote_index.write_text(
+        GeosCfCatalog(generated_at="2026-12-01T12:00:00Z", entries=entries, gaps=[], ready_count=24).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "sync_verified_catalog",
+            "--skip-if-current-index",
+            str(remote_index),
+            "--latest-hours",
+            "24",
+            "--max-probe-hours",
+            "6",
+            "--archive-dir",
+            str(archive_dir),
+            "--end-utc",
+            end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ],
+    )
+    cli.main()
+    out = capsys.readouterr().out
+    assert "UP_TO_DATE" in out
+    assert "2026-12-01T10:30:00Z" in out
+
+
+def test_merge_and_trim_catalog_retains_48h_and_filters_missing_remote_dirs() -> None:
+    cli = import_module("backend.scripts.sync_verified_catalog")
+    base = datetime(2026, 11, 29, 0, 30, tzinfo=timezone.utc)
+
+    remote_entries = []
+    for h in range(40):
+        ts = (base + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        remote_entries.append(
+            CatalogEntry(
+                id=f"{h + 1:064x}",
+                filename=f"r-{h}.nc4",
+                timestamp_utc=ts,
+                sha256=f"{h + 1:064x}",
+                size_bytes=10,
+                status="ready",
+                provenance="download_receipt",
+            )
+        )
+    # Include one entry missing from remote dirs that must be filtered out
+    remote_entries.append(
+        CatalogEntry(
+            id="f" * 64,
+            filename="missing-remote.nc4",
+            timestamp_utc=(base + timedelta(hours=40)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            sha256="f" * 64,
+            size_bytes=10,
+            status="ready",
+            provenance="download_receipt",
+        )
+    )
+    remote_cat = GeosCfCatalog(generated_at="2026-12-01T00:00:00Z", entries=remote_entries, gaps=[], ready_count=len(remote_entries))
+
+    local_entries = []
+    for h in range(38, 60):
+        ts = (base + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        local_entries.append(
+            CatalogEntry(
+                id=f"{1000 + h:064x}",
+                filename=f"l-{h}.nc4",
+                timestamp_utc=ts,
+                sha256=f"{1000 + h:064x}",
+                size_bytes=20,
+                status="ready",
+                provenance="download_receipt",
+            )
+        )
+    local_cat = GeosCfCatalog(generated_at="2026-12-01T12:00:00Z", entries=local_entries, gaps=[], ready_count=len(local_entries))
+
+    valid_remote_ids = {f"{h + 1:064x}" for h in range(40)}
+    merged = cli.merge_and_trim_catalog(remote_cat, local_cat, retention_hours=48, valid_remote_ids=valid_remote_ids)
+    assert merged.ready_count == 48
+    assert merged.download_policy == "manual_only"
+    assert len(merged.entries) == 48
+    # Hours 12..59 kept (48 hours total), and missing-remote entry was excluded
+    assert merged.entries[0].timestamp_utc == (base + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert merged.entries[-1].timestamp_utc == (base + timedelta(hours=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert all(e.id != "f" * 64 for e in merged.entries)
+    # Local overrides remote on overlapping timestamp (hour 38)
+    hour_38_ts = (base + timedelta(hours=38)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hour_38 = next(e for e in merged.entries if e.timestamp_utc == hour_38_ts)
+    assert hour_38.id == f"{1038:064x}"
+
+
+def test_sync_granules_to_db_prunes_older_than_15_days(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    cli = _import_sync_cli(monkeypatch)
+    try:
+        from backend.src.core.database import Base
+        from backend.src.models.entities import DatasetAsset, DatasetSource, ObservationSample
+    except ImportError:
+        from src.core.database import Base
+        from src.models.entities import DatasetAsset, DatasetSource, ObservationSample
+
+    db_path = tmp_path / "retention.db"
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}", connect_args={"check_same_thread": False})
+    TestSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    monkeypatch.setattr(cli, "init_db", lambda: Base.metadata.create_all(bind=engine))
+    monkeypatch.setattr(cli, "SessionLocal", TestSession)
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    old_dt = now - timedelta(days=20)
+    recent_dt = now - timedelta(days=5)
+
+    with TestSession() as db:
+        db.add(
+            DatasetSource(
+                id="geos-cf-v2-aqc",
+                provider="NASA GMAO",
+                product="aqc_tavg_1hr_glo_L1440x721_slv",
+                source_url="https://portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2/ana",
+            )
+        )
+        db.add_all(
+            [
+                DatasetAsset(
+                    id="asset-old",
+                    dataset_source_id="geos-cf-v2-aqc",
+                    original_filename="old.nc4",
+                    storage_path="data/nasa-archive/old.nc4",
+                    checksum_sha256="a" * 64,
+                    time_start=old_dt,
+                    time_end=old_dt,
+                ),
+                DatasetAsset(
+                    id="asset-recent",
+                    dataset_source_id="geos-cf-v2-aqc",
+                    original_filename="recent.nc4",
+                    storage_path="data/nasa-archive/recent.nc4",
+                    checksum_sha256="b" * 64,
+                    time_start=recent_dt,
+                    time_end=recent_dt,
+                ),
+            ]
+        )
+        db.add_all(
+            [
+                ObservationSample(
+                    dataset_source_id="geos-cf-v2-aqc",
+                    dataset_asset_id="asset-old",
+                    grid_latitude=21.0,
+                    grid_longitude=105.75,
+                    timestamp_utc=old_dt,
+                    variable="PM25_RH35",
+                    value=50.0,
+                    unit="ug m-3",
+                    quality_status="valid",
+                ),
+                ObservationSample(
+                    dataset_source_id="geos-cf-v2-aqc",
+                    dataset_asset_id="asset-recent",
+                    grid_latitude=21.0,
+                    grid_longitude=105.75,
+                    timestamp_utc=recent_dt,
+                    variable="PM25_RH35",
+                    value=30.0,
+                    unit="ug m-3",
+                    quality_status="valid",
+                ),
+            ]
+        )
+        db.commit()
+
+    archive_dir = tmp_path / "archive"
+    fresh_dt = datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc)
+    fresh_nc = _seed_verified_granule(archive_dir, tmp_path / "scratch", cli, fresh_dt, fill_value=12.0)
+
+    stats = cli.sync_granules_to_db([fresh_nc], db_retention_days=15, reference_now=now)
+    assert stats["ingested_files"] == 1
+    assert stats["deleted_samples"] == 1
+    assert stats["deleted_assets"] == 1
+
+    with TestSession() as db:
+        remaining_assets = {a.id for a in db.query(DatasetAsset).all()}
+        assert "asset-old" not in remaining_assets
+        assert "asset-recent" in remaining_assets
+        assert len(remaining_assets) == 2
+        remaining_samples = db.query(ObservationSample).all()
+        assert all(
+            (s.timestamp_utc.replace(tzinfo=timezone.utc) if s.timestamp_utc.tzinfo is None else s.timestamp_utc)
+            >= (now - timedelta(days=15))
+            for s in remaining_samples
+        )
