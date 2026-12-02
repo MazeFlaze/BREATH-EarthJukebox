@@ -137,6 +137,8 @@ az containerapp create \
         ENVIRONMENT="production" \
         DEBUG="False" \
         GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
+        NASA_SYNC_MODE="catalog_readonly" \
+        NASA_AUTO_SYNC_ENABLED="False" \
         ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
     --output none
 

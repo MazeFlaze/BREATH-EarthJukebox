@@ -270,6 +270,8 @@ jobs:
                 ENVIRONMENT="production" \
                 DEBUG="False" \
                 GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
+                NASA_SYNC_MODE="catalog_readonly" \
+                NASA_AUTO_SYNC_ENABLED="False" \
               --output none
           else
             echo "Creating new Backend Container App with scale-to-zero..."
@@ -296,6 +298,8 @@ jobs:
                 ENVIRONMENT="production" \
                 DEBUG="False" \
                 GEOS_CF_CATALOG_ROOT="${CATALOG_MOUNT_PATH}" \
+                NASA_SYNC_MODE="catalog_readonly" \
+                NASA_AUTO_SYNC_ENABLED="False" \
               --output none
           fi
 
