@@ -79,10 +79,12 @@ class GEOSCFProvider(BaseNasaProvider):
         self.portal_url = (portal_url or self.DEFAULT_PORTAL_URL).rstrip("/")
         self.opendap_url = (opendap_url or self.DEFAULT_OPENDAP_URL).rstrip("/")
         self.product = product or self.DEFAULT_PRODUCT
+        self._use_default_storage = raw_storage_dir is None
         if raw_storage_dir is None:
             from ..core.config import settings
             raw_storage_dir = settings.DATA_STORAGE_ROOT
         self.raw_storage_dir = raw_storage_dir
+        self._init_raw_storage_dir = raw_storage_dir
         self.raw_storage_dir.mkdir(parents=True, exist_ok=True)
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
@@ -168,19 +170,29 @@ class GEOSCFProvider(BaseNasaProvider):
 
     def list_available_times(self) -> List[str]:
         """
-        Scans local raw and NASA archive storage for already-downloaded GEOS-CF granules
+        Scans local raw, NASA archive storage, and mounted verified catalog (for default provider)
         and returns sorted ISO timestamps.
         """
         from ..core.config import settings
 
-        search_dirs: List[Path] = [self.raw_storage_dir]
+        is_default_storage = (
+            (self._use_default_storage and self.raw_storage_dir == self._init_raw_storage_dir)
+            or self.raw_storage_dir == settings.DATA_STORAGE_ROOT
+        )
+        active_raw_dir = Path(settings.DATA_STORAGE_ROOT) if is_default_storage else self.raw_storage_dir
+        search_dirs: List[Path] = [active_raw_dir]
         archive_root = getattr(settings, "NASA_ARCHIVE_ROOT", None)
-        if archive_root is not None and self.raw_storage_dir == settings.DATA_STORAGE_ROOT:
+        if archive_root is not None and is_default_storage:
             archive_path = Path(archive_root)
             if archive_path not in search_dirs and archive_path.exists():
                 search_dirs.insert(0, archive_path)
 
-        times = []
+        times: List[str] = []
+        if is_default_storage:
+            from ..services.catalog_grid_service import catalog_grid_service
+
+            times.extend(catalog_grid_service.list_ready_timestamps())
+
         for directory in search_dirs:
             if not directory.exists():
                 continue
@@ -300,6 +312,10 @@ class GEOSCFProvider(BaseNasaProvider):
                     self.cleanup_old_granules()
                 return final_path
 
+            except FileNotFoundError:
+                if temp_path.exists():
+                    temp_path.unlink()
+                raise
             except Exception as e:
                 last_error = e
                 if temp_path.exists():

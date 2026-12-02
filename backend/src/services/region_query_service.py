@@ -22,6 +22,7 @@ from ..providers.geos_cf import GEOSCFProvider
 from ..repositories.dataset_repository import DatasetRepository
 from ..utils.logger import logger
 from ..utils.storage import resolve_asset_path
+from .catalog_grid_service import catalog_grid_service
 from .jukebox_helpers import (
     build_normalization_meta,
     build_provenance_meta,
@@ -126,23 +127,34 @@ class RegionQueryService:
             if candidate.exists():
                 file_path = candidate
 
-        if file_path is None:
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"No local NetCDF granule found for dataset '{request.datasetId}' at '{iso_time}'. "
-                    "ROI spatial aggregation requires an ingested local granule."
-                ),
-            )
-
         try:
-            raw_summary = self._summarize_file(
-                file_path=file_path,
-                request=request,
-                bbox=bbox,
-                polygon_rings=polygon_rings,
-                target_dt=py_dt,
-            )
+            if file_path is not None:
+                raw_summary = self._summarize_file(
+                    file_path=file_path,
+                    request=request,
+                    bbox=bbox,
+                    polygon_rings=polygon_rings,
+                    target_dt=py_dt,
+                )
+            else:
+                catalog_res = catalog_grid_service.open_as_xarray_dataset(iso_time, [request.variable])
+                if catalog_res is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"No local NetCDF granule or verified catalog snapshot found for dataset "
+                            f"'{request.datasetId}' at '{iso_time}'."
+                        ),
+                    )
+                ds_cat, _ = catalog_res
+                with ds_cat:
+                    raw_summary = self._summarize_dataset(
+                        ds=ds_cat,
+                        request=request,
+                        bbox=bbox,
+                        polygon_rings=polygon_rings,
+                        target_dt=py_dt,
+                    )
         except KeyError as ke:
             raise HTTPException(
                 status_code=404,
@@ -228,7 +240,38 @@ class RegionQueryService:
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
     @staticmethod
+    def _summarize_dataset(
+        ds: Any,
+        request: RegionJukeboxRequest,
+        bbox: BoundingBoxInput,
+        polygon_rings: Optional[List[List[Tuple[float, float]]]],
+        target_dt: datetime,
+    ) -> Dict[str, Any]:
+        """Aggregates ROI summary statistics from an open xarray.Dataset."""
+        if request.bounds is not None or polygon_rings is not None:
+            return NetCDFProcessor.extract_bbox_summary(
+                ds=ds,
+                variable=request.variable,
+                lat_min=bbox.latMin,
+                lat_max=bbox.latMax,
+                lon_min=bbox.lonMin,
+                lon_max=bbox.lonMax,
+                timestamp=target_dt,
+                polygon_rings=polygon_rings,
+            )
+        assert request.center is not None
+        return NetCDFProcessor.extract_region_summary(
+            ds=ds,
+            variable=request.variable,
+            lat=request.center.lat,
+            lon=request.center.lon,
+            delta_deg=request.deltaDeg,
+            timestamp=target_dt,
+        )
+
+    @classmethod
     def _summarize_file(
+        cls,
         file_path: Path,
         request: RegionJukeboxRequest,
         bbox: BoundingBoxInput,
@@ -237,26 +280,7 @@ class RegionQueryService:
     ) -> Dict[str, Any]:
         """Opens a single NetCDF granule and aggregates ROI summary statistics."""
         with NetCDFProcessor.open_dataset(file_path) as ds:
-            if request.bounds is not None or polygon_rings is not None:
-                return NetCDFProcessor.extract_bbox_summary(
-                    ds=ds,
-                    variable=request.variable,
-                    lat_min=bbox.latMin,
-                    lat_max=bbox.latMax,
-                    lon_min=bbox.lonMin,
-                    lon_max=bbox.lonMax,
-                    timestamp=target_dt,
-                    polygon_rings=polygon_rings,
-                )
-            assert request.center is not None
-            return NetCDFProcessor.extract_region_summary(
-                ds=ds,
-                variable=request.variable,
-                lat=request.center.lat,
-                lon=request.center.lon,
-                delta_deg=request.deltaDeg,
-                timestamp=target_dt,
-            )
+            return cls._summarize_dataset(ds, request, bbox, polygon_rings, target_dt)
 
     def _build_daily_series(
         self,
@@ -270,8 +294,8 @@ class RegionQueryService:
         fallback_raw_unit: str,
     ) -> Tuple[List[float], List[str]]:
         """
-        Samples same-UTC-day regional mean values in chronological steps (>= seriesStepHours),
-        reusing the already-computed current timestamp summary to keep latency under FE abort limits.
+        Samples same-UTC-day (or trailing 24h catalog window) regional mean values in chronological
+        steps (>= seriesStepHours), reusing the already-computed current timestamp summary.
         """
         utc_target = self._ensure_utc(target_dt)
         day_start = utc_target.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -280,48 +304,79 @@ class RegionQueryService:
         day_assets = DatasetRepository.get_assets_in_range(db, request.datasetId, day_start, day_end)
         step_seconds = max(1, request.seriesStepHours) * 3600
 
-        series_vals: List[float] = []
-        series_ts: List[str] = []
-        last_selected: Optional[datetime] = None
-
+        slots: Dict[str, Tuple[datetime, Optional[Path]]] = {}
         for asset in day_assets:
             asset_dt = self._ensure_utc(asset.time_start)
             if asset_dt < day_start or asset_dt > day_end:
                 continue
+            resolved = asset.resolve_path()
+            if resolved is None:
+                continue
+            slots[asset_dt.strftime("%Y-%m-%dT%H:%M:%SZ")] = (asset_dt, resolved)
 
-            if last_selected is not None and (asset_dt - last_selected).total_seconds() < step_seconds - 60:
+        catalog_times = catalog_grid_service.list_ready_timestamps()
+        for ts_str in catalog_times:
+            cat_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if day_start <= cat_dt <= day_end and ts_str not in slots:
+                slots[ts_str] = (cat_dt, None)
+
+        if len(slots) < 2 and catalog_times:
+            window_start = utc_target - timedelta(hours=21)
+            for ts_str in catalog_times:
+                cat_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if window_start <= cat_dt <= utc_target and ts_str not in slots:
+                    slots[ts_str] = (cat_dt, None)
+
+        ordered_slots = sorted(slots.items(), key=lambda item: item[1][0])
+
+        series_vals: List[float] = []
+        series_ts: List[str] = []
+        last_selected: Optional[datetime] = None
+
+        for slot_iso, (slot_dt, asset_path) in ordered_slots:
+            if last_selected is not None and (slot_dt - last_selected).total_seconds() < step_seconds - 60:
                 continue
 
             # Reuse primary query result for matching timestamp without reopening the granule
-            if abs((asset_dt - utc_target).total_seconds()) < 60:
-                last_selected = asset_dt
+            if abs((slot_dt - utc_target).total_seconds()) < 60:
+                last_selected = slot_dt
                 if current_display_mean is not None:
                     series_vals.append(float(current_display_mean))
                     series_ts.append(current_timestamp)
                 continue
 
-            asset_path = asset.resolve_path()
-            if asset_path is None:
-                continue
-
             try:
-                slot_summary = self._summarize_file(
-                    file_path=asset_path,
-                    request=request,
-                    bbox=bbox,
-                    polygon_rings=polygon_rings,
-                    target_dt=asset_dt,
-                )
+                if asset_path is not None:
+                    slot_summary = self._summarize_file(
+                        file_path=asset_path,
+                        request=request,
+                        bbox=bbox,
+                        polygon_rings=polygon_rings,
+                        target_dt=slot_dt,
+                    )
+                else:
+                    cat_res = catalog_grid_service.open_as_xarray_dataset(slot_iso, [request.variable])
+                    if cat_res is None:
+                        continue
+                    ds_cat, _ = cat_res
+                    with ds_cat:
+                        slot_summary = self._summarize_dataset(
+                            ds=ds_cat,
+                            request=request,
+                            bbox=bbox,
+                            polygon_rings=polygon_rings,
+                            target_dt=slot_dt,
+                        )
             except (KeyError, ValueError):
                 continue
             slot_raw_unit = slot_summary.get("raw_unit") or fallback_raw_unit
             _, slot_disp_mean, _ = normalize_and_convert(
                 request.variable, slot_summary["mean"], request.normalizationMethod, slot_raw_unit
             )
-            last_selected = asset_dt
+            last_selected = slot_dt
             if slot_disp_mean is not None:
                 series_vals.append(float(slot_disp_mean))
-                series_ts.append(slot_summary.get("timestamp") or asset_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                series_ts.append(slot_summary.get("timestamp") or slot_iso)
 
         if not series_vals and current_display_mean is not None:
             series_vals.append(float(current_display_mean))

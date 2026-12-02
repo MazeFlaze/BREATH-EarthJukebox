@@ -174,3 +174,24 @@ class ObservationRepository:
             db.commit()
             db.refresh(sample)
         return sample
+
+    @staticmethod
+    def prune_samples_older_than(
+        db: Session,
+        dataset_source_id: str,
+        cutoff_utc: datetime,
+        *,
+        auto_commit: bool = True,
+    ) -> int:
+        """Deletes observation samples older than cutoff_utc for a dataset source."""
+        deleted = (
+            db.query(ObservationSample)
+            .filter(
+                ObservationSample.dataset_source_id == dataset_source_id,
+                ObservationSample.timestamp_utc < cutoff_utc,
+            )
+            .delete(synchronize_session=False)
+        )
+        if auto_commit:
+            db.commit()
+        return int(deleted or 0)

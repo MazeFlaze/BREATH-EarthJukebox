@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     MAX_RAW_FILES_TO_KEEP: int = 24
 
     # Automated NASA GEOS-CF Live Sync Configuration
+    NASA_SYNC_MODE: Literal["auto", "catalog_readonly", "local_write"] = "auto"
     NASA_AUTO_SYNC_ENABLED: bool = False
     NASA_AUTO_SYNC_INTERVAL_MINUTES: int = 180
     NASA_AUTO_SYNC_LATEST_HOURS: int = 8

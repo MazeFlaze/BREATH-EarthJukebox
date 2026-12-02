@@ -23,6 +23,7 @@ from ..repositories.dataset_repository import DatasetRepository
 from ..repositories.observation_repository import ObservationRepository
 from ..utils.logger import logger
 from ..utils.storage import get_portable_storage_path, resolve_asset_path
+from .catalog_grid_service import catalog_grid_service
 from .jukebox_helpers import (
     build_normalization_meta,
     build_provenance_meta,
@@ -151,43 +152,74 @@ class SpatialQueryService:
             asset.original_filename if asset else expected_filename,
         )
         raw_points = None
+        catalog_entry = None
 
         if not file_path:
             candidate_path = self.provider.raw_storage_dir / expected_filename
             if candidate_path.exists():
                 file_path = candidate_path
             else:
-                # Attempt OPeNDAP remote subsetting first without downloading 6.5MB file
-                opendap_succeeded = True
-                opendap_points = []
-                for idx, loc in enumerate(request.locations):
-                    pt = self.provider.extract_point_opendap(req_dt.to_pydatetime(), loc.lat, loc.lon, request.variable)
-                    if pt:
-                        pt["order"] = idx
-                        pt["locationId"] = loc.id
-                        opendap_points.append(pt)
-                    else:
-                        opendap_succeeded = False
-                        break
-
-                if opendap_succeeded and len(opendap_points) == len(request.locations):
-                    raw_points = opendap_points
-                    file_path = None
+                catalog_res = catalog_grid_service.open_as_xarray_dataset(iso_time, [request.variable])
+                if catalog_res is not None:
+                    ds_cat, catalog_entry = catalog_res
+                    with ds_cat:
+                        try:
+                            extracted_points = []
+                            for idx, loc in enumerate(request.locations):
+                                pt = NetCDFProcessor.extract_point_value(
+                                    ds_cat, request.variable, loc.lat, loc.lon, timestamp=iso_time
+                                )
+                                pt["order"] = idx
+                                pt["locationId"] = loc.id
+                                extracted_points.append(pt)
+                            raw_points = extracted_points
+                        except KeyError as ke:
+                            raise HTTPException(
+                                status_code=404,
+                                detail=f"Variable '{request.variable}' is not available in catalog for '{iso_time}': {ke}",
+                            ) from ke
+                        except ValueError as ve:
+                            raise HTTPException(status_code=422, detail=str(ve)) from ve
                 else:
-                    # Fallback to upstream full granule download
-                    try:
-                        file_path = self.provider.fetch_granule(iso_time)
-                    except FileNotFoundError:
+                    from .nasa_sync_service import nasa_auto_sync_service
+
+                    if nasa_auto_sync_service.resolve_sync_mode() == "catalog_readonly":
                         raise HTTPException(
                             status_code=404,
-                            detail=f"NASA observation for timestamp '{iso_time}' not available upstream or locally.",
+                            detail=f"NASA observation for timestamp '{iso_time}' not available in verified catalog.",
                         )
-                    except Exception as e:
-                        logger.error(f"Upstream fetch error: {e}")
-                        raise HTTPException(
-                            status_code=503,
-                            detail=f"Upstream NASA data service temporarily unavailable: {e}",
-                        )
+
+                    # Attempt OPeNDAP remote subsetting first without downloading 6.5MB file
+                    opendap_succeeded = True
+                    opendap_points = []
+                    for idx, loc in enumerate(request.locations):
+                        pt = self.provider.extract_point_opendap(req_dt.to_pydatetime(), loc.lat, loc.lon, request.variable)
+                        if pt:
+                            pt["order"] = idx
+                            pt["locationId"] = loc.id
+                            opendap_points.append(pt)
+                        else:
+                            opendap_succeeded = False
+                            break
+
+                    if opendap_succeeded and len(opendap_points) == len(request.locations):
+                        raw_points = opendap_points
+                        file_path = None
+                    else:
+                        # Fallback to upstream full granule download
+                        try:
+                            file_path = self.provider.fetch_granule(iso_time)
+                        except FileNotFoundError:
+                            raise HTTPException(
+                                status_code=404,
+                                detail=f"NASA observation for timestamp '{iso_time}' not available upstream or locally.",
+                            )
+                        except Exception as e:
+                            logger.error(f"Upstream fetch error: {e}")
+                            raise HTTPException(
+                                status_code=503,
+                                detail=f"Upstream NASA data service temporarily unavailable: {e}",
+                            )
 
         # Ensure DatasetSource is registered
         source = DatasetRepository.get_source(db, request.datasetId)
@@ -206,17 +238,30 @@ class SpatialQueryService:
 
         # Ensure DatasetAsset is registered
         if not asset:
-            filename = file_path.name if file_path else self.provider.format_granule_filename(req_dt.to_pydatetime())
+            filename = (
+                file_path.name
+                if file_path
+                else (catalog_entry.filename if catalog_entry else self.provider.format_granule_filename(req_dt.to_pydatetime()))
+            )
             asset_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{request.datasetId}:{filename}"))
             asset = DatasetRepository.get_asset(db, asset_id)
             if not asset:
+                storage_ref = (
+                    get_portable_storage_path(file_path)
+                    if file_path
+                    else (
+                        f"catalog:{catalog_entry.id}"
+                        if catalog_entry
+                        else f"opendap:{self.provider.build_opendap_url(req_dt.to_pydatetime())}"
+                    )
+                )
                 asset = DatasetRepository.register_asset(
                     db=db,
                     asset_id=asset_id,
                     dataset_source_id=request.datasetId,
                     original_filename=filename,
-                    storage_path=get_portable_storage_path(file_path) if file_path else f"opendap:{self.provider.build_opendap_url(req_dt.to_pydatetime())}",
-                    checksum_sha256="",
+                    storage_path=storage_ref,
+                    checksum_sha256=catalog_entry.id if catalog_entry else "",
                     time_start=req_dt.to_pydatetime(),
                     time_end=req_dt.to_pydatetime(),
                 )

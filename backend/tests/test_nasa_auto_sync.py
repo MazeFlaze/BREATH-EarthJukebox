@@ -88,6 +88,7 @@ def test_nasa_auto_sync_service_probing_download_and_status(tmp_path: Path, monk
     monkeypatch.setattr(settings, "NASA_ARCHIVE_ROOT", archive_dir)
     monkeypatch.setattr(settings, "DATA_STORAGE_ROOT", raw_dir)
     monkeypatch.setattr(settings, "GEOS_CF_CATALOG_ROOT", catalog_dir)
+    monkeypatch.setattr(settings, "NASA_SYNC_MODE", "local_write")
 
     end_utc = datetime(2026, 11, 15, 0, 30, tzinfo=timezone.utc)
     dt_1 = end_utc - timedelta(hours=1)  # 2026-11-14T23:30:00Z
@@ -181,3 +182,87 @@ def test_sync_api_endpoints_and_error_guards(monkeypatch: pytest.MonkeyPatch) ->
         },
     )
     assert bad_lon_resp.status_code == 422
+
+
+def test_catalog_readonly_sync_refreshes_without_network_or_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import import_module
+
+    try:
+        from backend.src.services.catalog_grid_service import catalog_grid_service
+        from backend.src.services.geos_cf_catalog_service import export_catalog
+    except ImportError:
+        from src.services.catalog_grid_service import catalog_grid_service
+        from src.services.geos_cf_catalog_service import export_catalog
+
+    empty_archive = tmp_path / "empty_archive"
+    empty_raw = tmp_path / "empty_raw"
+    staging_dir = tmp_path / "staging"
+    catalog_dir = tmp_path / "catalog"
+    empty_archive.mkdir()
+    empty_raw.mkdir()
+
+    dt = datetime(2026, 12, 1, 6, 30, tzinfo=timezone.utc)
+    nc_path = staging_dir / f"GEOS.cf.ana.{provenance.PRODUCT}.{dt.strftime('%Y%m%d_%H%Mz')}.R0.nc4"
+    nc_path.parent.mkdir(parents=True, exist_ok=True)
+    nc_path.write_bytes(_build_full_grid_netcdf_bytes(tmp_path / "scratch", dt, fill_value=15.0))
+    provenance.write_receipt(
+        nc_path,
+        f"{provenance.NCCS_PREFIX}Y{dt.strftime('%Y')}/M{dt.strftime('%m')}/D{dt.strftime('%d')}/{nc_path.name}",
+    )
+    export_catalog([staging_dir], catalog_dir, scientific_only=True)
+
+    monkeypatch.setattr(settings, "NASA_ARCHIVE_ROOT", empty_archive)
+    monkeypatch.setattr(settings, "DATA_STORAGE_ROOT", empty_raw)
+    monkeypatch.setattr(settings, "GEOS_CF_CATALOG_ROOT", catalog_dir)
+    monkeypatch.setattr(settings, "NASA_SYNC_MODE", "catalog_readonly")
+    catalog_grid_service.invalidate()
+
+    provider_module = import_module(GEOSCFProvider.__module__)
+    monkeypatch.setattr(
+        provider_module.httpx,
+        "Client",
+        MagicMock(side_effect=AssertionError("catalog_readonly must not make HTTP calls")),
+    )
+
+    resp = client.post("/api/v1/datasets/geos-cf-v2-aqc/sync", json={"scientificOnly": True, "background": True})
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["syncMode"] == "catalog_readonly"
+    assert payload["state"] == "completed"
+    assert payload["latestTimestampUtc"] == "2026-12-01T06:30:00Z"
+    assert payload["availableTimes"] == ["2026-12-01T06:30:00Z"]
+    assert payload["catalogGeneratedAt"] is not None
+    assert not list(empty_archive.iterdir())
+    assert not list(empty_raw.iterdir())
+    catalog_grid_service.invalidate()
+
+
+def test_fetch_granule_404_fails_fast_without_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from importlib import import_module
+
+    provider_module = import_module(GEOSCFProvider.__module__)
+    real_client = httpx.Client
+    attempts = 0
+    slept: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        provider_module.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr(provider_module.time, "sleep", lambda sec: slept.append(sec))
+
+    provider = GEOSCFProvider(raw_storage_dir=tmp_path, max_retries=3)
+    with pytest.raises(FileNotFoundError):
+        provider.fetch_granule("2026-12-01T00:30:00Z")
+
+    assert attempts == 1
+    assert slept == []

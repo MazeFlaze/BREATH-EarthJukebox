@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 from ..models.entities import DatasetSource, DatasetAsset
+from .observation_repository import ObservationRepository
 
 
 class DatasetRepository:
@@ -138,3 +139,34 @@ class DatasetRepository:
         db.commit()
         db.refresh(asset)
         return asset
+
+    @staticmethod
+    def prune_older_than(
+        db: Session,
+        dataset_source_id: str,
+        cutoff_utc: datetime,
+    ) -> Dict[str, int]:
+        """
+        Prunes observation samples and dataset assets older than cutoff_utc.
+        Deletes child samples explicitly before parent assets for SQLite and PostgreSQL parity.
+        """
+        deleted_samples = ObservationRepository.prune_samples_older_than(
+            db,
+            dataset_source_id=dataset_source_id,
+            cutoff_utc=cutoff_utc,
+            auto_commit=False,
+        )
+        deleted_assets = int(
+            db.query(DatasetAsset)
+            .filter(
+                DatasetAsset.dataset_source_id == dataset_source_id,
+                DatasetAsset.time_end < cutoff_utc,
+            )
+            .delete(synchronize_session=False)
+            or 0
+        )
+        db.commit()
+        return {
+            "deleted_samples": deleted_samples,
+            "deleted_assets": deleted_assets,
+        }

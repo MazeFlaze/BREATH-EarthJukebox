@@ -66,3 +66,9 @@ class DatasetSyncStatus(BaseModel):
     lastError: Optional[str] = Field(None, description="Last error message if state is 'error'")
     ingestedCount: int = Field(0, ge=0, description="Number of granules newly downloaded/ingested")
     skippedCount: int = Field(0, ge=0, description="Number of granules already cached locally")
+    syncMode: Optional[Literal["catalog_readonly", "local_write"]] = Field(
+        None, description="Effective sync mode ('catalog_readonly' on production ReadOnly mounts or 'local_write' locally)"
+    )
+    catalogGeneratedAt: Optional[str] = Field(
+        None, description="UTC ISO timestamp from the mounted verified catalog index.json"
+    )

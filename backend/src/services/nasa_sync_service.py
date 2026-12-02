@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import threading
-from typing import List, Optional, Union
+from typing import List, Literal, Optional, Union
 
 import httpx
 from fastapi import HTTPException
@@ -17,6 +18,7 @@ from ..core.database import SessionLocal
 from ..providers.geos_cf import GEOSCFProvider
 from ..providers.geos_cf_provenance import checksum_file, inspect_asset, receipt_path, valid_receipt
 from ..utils.logger import logger
+from .catalog_grid_service import catalog_grid_service
 from .geos_cf_catalog_service import export_catalog
 from .ingestion_service import IngestionService
 
@@ -74,11 +76,49 @@ class NasaAutoSyncService:
                 detail=f"Dataset '{dataset_id}' does not support live NASA GEOS-CF sync. Available: ['{GEOSCFProvider.DATASET_ID}']",
             )
 
+    @staticmethod
+    def resolve_sync_mode() -> Literal["catalog_readonly", "local_write"]:
+        """
+        Determines whether sync operates in read-only catalog refresh mode (production ACA /
+        ReadOnly Azure File Share) or local write/download mode (local development).
+        """
+        configured = getattr(settings, "NASA_SYNC_MODE", "auto")
+        if configured in ("catalog_readonly", "local_write"):
+            return configured  # type: ignore[return-value]
+        if str(getattr(settings, "ENVIRONMENT", "")).strip().lower() == "production":
+            return "catalog_readonly"
+        probe = Path(settings.GEOS_CF_CATALOG_ROOT)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if probe.exists() and not os.access(probe, os.W_OK):
+            return "catalog_readonly"
+        return "local_write"
+
     def get_status(self, dataset_id: str = GEOSCFProvider.DATASET_ID) -> DatasetSyncStatus:
-        """Returns current live sync status and available local/archive timestamps."""
+        """Returns current live sync status and available local/archive/catalog timestamps."""
         self._validate_dataset_id(dataset_id)
+        sync_mode = self.resolve_sync_mode()
         available_times = GEOSCFProvider().list_available_times()
+        catalog_meta = catalog_grid_service.get_catalog_meta()
+        catalog_generated_at = catalog_meta.get("generated_at")
         latest_ts = available_times[-1] if available_times else None
+
+        if sync_mode == "catalog_readonly":
+            return DatasetSyncStatus(
+                datasetId=dataset_id,
+                state="completed" if available_times else "idle",
+                progressCompleted=len(available_times),
+                progressTotal=len(available_times),
+                latestTimestampUtc=latest_ts,
+                availableTimes=available_times,
+                lastSyncedAt=catalog_generated_at,
+                lastError=None,
+                ingestedCount=0,
+                skippedCount=len(available_times),
+                syncMode="catalog_readonly",
+                catalogGeneratedAt=catalog_generated_at,
+            )
+
         with self._lock:
             return DatasetSyncStatus(
                 datasetId=dataset_id,
@@ -91,6 +131,8 @@ class NasaAutoSyncService:
                 lastError=self._last_error,
                 ingestedCount=self._ingested_count,
                 skippedCount=self._skipped_count,
+                syncMode="local_write",
+                catalogGeneratedAt=catalog_generated_at,
             )
 
     def trigger_sync(
@@ -104,8 +146,17 @@ class NasaAutoSyncService:
         background: bool = True,
         end_utc: Optional[Union[datetime, str]] = None,
     ) -> DatasetSyncStatus:
-        """Triggers a live NASA GEOS-CF sync job (background thread by default, or synchronous)."""
+        """
+        Triggers a NASA GEOS-CF sync job (in `local_write` mode) or safely invalidates caches and
+        re-reads the mounted verified catalog (in `catalog_readonly` production mode).
+        """
         self._validate_dataset_id(dataset_id)
+
+        if self.resolve_sync_mode() == "catalog_readonly":
+            catalog_grid_service.invalidate()
+            app_cache.invalidate_dataset(GEOSCFProvider.DATASET_ID)
+            logger.info("NASA sync running in catalog_readonly mode; refreshed mounted catalog cache.")
+            return self.get_status(dataset_id)
 
         target_count = max(1, int(latest_hours or settings.NASA_AUTO_SYNC_LATEST_HOURS))
         stride_hours = max(1, int(step_hours or settings.NASA_AUTO_SYNC_STEP_HOURS))
@@ -274,8 +325,13 @@ class NasaAutoSyncService:
                 settings.GEOS_CF_CATALOG_ROOT,
                 scientific_only=scientific_only,
             )
+            catalog_grid_service.invalidate()
         except Exception as cat_exc:
             logger.warning(f"Catalog export warning during NASA Auto-Sync: {cat_exc}")
+            with self._lock:
+                self._state = "error"
+                self._last_error = f"Catalog export failed: {cat_exc}"
+            return
 
         # 3. Enforce archive retention cap while keeping all newly selected granules
         self._prune_excess_archive_granules(
