@@ -63,6 +63,9 @@ import type {
 
 const DEFAULT_SELECTION = presetSelections[0];
 
+const isSyncStateActive = (state?: DatasetSyncStatus["state"] | null): boolean =>
+  state === "probing" || state === "downloading" || state === "indexing";
+
 /** Schedules non-critical background work so initial 3D globe rendering stays uncontested. */
 function scheduleWhenIdle(task: () => void, timeoutMs: number): () => void {
   if (typeof window === "undefined") return () => {};
@@ -259,16 +262,24 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   const applyBackendTimes = useCallback((times?: string[] | null) => {
     if (!Array.isArray(times) || times.length === 0) return;
     const sorted = Array.from(new Set(times)).sort();
+    const latestMs = Date.parse(sorted[sorted.length - 1] ?? "");
+    const recentWindow = Number.isFinite(latestMs)
+      ? sorted.filter((ts) => {
+          const ms = Date.parse(ts);
+          return Number.isFinite(ms) && latestMs - ms <= 24 * 3600 * 1000;
+        })
+      : sorted;
+    const sourceWindow = recentWindow.length >= 2 ? recentWindow : sorted.slice(-8);
     const displaySlots =
-      sorted.length > 8
+      sourceWindow.length > 8
         ? Array.from({ length: 8 }, (_, idx) => {
             const pos = Math.min(
-              sorted.length - 1,
-              Math.round((idx / 7) * (sorted.length - 1))
+              sourceWindow.length - 1,
+              Math.round((idx / 7) * (sourceWindow.length - 1))
             );
-            return sorted[pos];
+            return sourceWindow[pos];
           })
-        : sorted;
+        : sourceWindow;
     setAvailableTimestamps(displaySlots);
     setTimeIndex((prev) => Math.max(0, Math.min(displaySlots.length - 1, prev)));
   }, []);
@@ -302,7 +313,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   }, [applyBackendTimes]);
 
   const syncNasaData = useCallback(async () => {
-    if (isSyncingNasa) return;
+    if (isSyncingNasa || isSyncStateActive(nasaSyncStatus?.state)) return;
     setIsSyncingNasa(true);
     resetBackendCircuitBreaker();
     try {
@@ -314,6 +325,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       });
       if (!initial) {
         setBackendStatus("offline");
+        setIsSyncingNasa(false);
         return;
       }
       setBackendStatus("live");
@@ -322,33 +334,97 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
         applyBackendTimes(initial.availableTimes);
       }
 
-      let current = initial;
-      let attempts = 0;
-      while (
-        ["probing", "downloading", "indexing"].includes(current.state) &&
-        attempts < 60
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        attempts += 1;
-        const polled = await fetchDatasetSyncStatus("geos-cf-v2-aqc");
-        if (!polled) break;
-        current = polled;
-        setNasaSyncStatus(polled);
-        if (Array.isArray(polled.availableTimes) && polled.availableTimes.length > 0) {
-          applyBackendTimes(polled.availableTimes);
+      if (!isSyncStateActive(initial.state)) {
+        const availability = await fetchDatasetAvailability("geos-cf-v2-aqc");
+        if (availability && availability.availableTimes.length > 0) {
+          applyBackendTimes(availability.availableTimes);
         }
+        resetBackendCircuitBreaker();
+        setSyncEpoch((n) => n + 1);
+        setIsSyncingNasa(false);
       }
-
-      const availability = await fetchDatasetAvailability("geos-cf-v2-aqc");
-      if (availability && availability.availableTimes.length > 0) {
-        applyBackendTimes(availability.availableTimes);
-      }
-      resetBackendCircuitBreaker();
-      setSyncEpoch((n) => n + 1);
-    } finally {
+    } catch {
       setIsSyncingNasa(false);
     }
-  }, [isSyncingNasa, applyBackendTimes]);
+  }, [isSyncingNasa, nasaSyncStatus?.state, applyBackendTimes]);
+
+  const activeSync = isSyncStateActive(nasaSyncStatus?.state);
+
+  useEffect(() => {
+    if (!isMapWorkspace || !activeSync) return;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    setIsSyncingNasa(true);
+
+    const pollOnce = async () => {
+      let consecutiveFailures = 0;
+      while (!cancelled) {
+        await new Promise<void>((resolve) => {
+          timerId = setTimeout(resolve, 1500);
+        });
+        if (cancelled) return;
+
+        const polled = await fetchDatasetSyncStatus("geos-cf-v2-aqc");
+        if (cancelled) return;
+
+        if (!polled) {
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 5) {
+            setBackendStatus("offline");
+            setNasaSyncStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    state: "error",
+                    lastError: "Lost connection while waiting for NASA sync completion.",
+                  }
+                : prev
+            );
+            setIsSyncingNasa(false);
+            return;
+          }
+          continue;
+        }
+
+        consecutiveFailures = 0;
+
+        if (!isSyncStateActive(polled.state)) {
+          let nextTimes = polled.availableTimes;
+          if (polled.state === "completed") {
+            const availability = await fetchDatasetAvailability("geos-cf-v2-aqc");
+            if (cancelled) return;
+            if (availability && availability.availableTimes.length > 0) {
+              nextTimes = availability.availableTimes;
+            }
+          }
+
+          setBackendStatus("live");
+          setNasaSyncStatus(polled);
+          if (polled.state === "completed") {
+            if (Array.isArray(nextTimes) && nextTimes.length > 0) {
+              applyBackendTimes(nextTimes);
+            }
+            resetBackendCircuitBreaker();
+            setSyncEpoch((n) => n + 1);
+          }
+          setIsSyncingNasa(false);
+          return;
+        }
+
+        setBackendStatus("live");
+        setNasaSyncStatus(polled);
+      }
+    };
+
+    void pollOnce();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
+    };
+  }, [isMapWorkspace, activeSync, applyBackendTimes]);
 
   useEffect(() => {
     if (!isMapWorkspace) return;
