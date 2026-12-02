@@ -15,6 +15,7 @@ from ..api.schemas.dataset_metadata_schema import DatasetSyncStatus
 from ..core.cache import app_cache
 from ..core.config import settings
 from ..core.database import SessionLocal
+from ..providers import geos_cf as geos_cf_module
 from ..providers.geos_cf import GEOSCFProvider
 from ..providers.geos_cf_provenance import checksum_file, inspect_asset, receipt_path, valid_receipt
 from ..utils.logger import logger
@@ -68,6 +69,8 @@ class NasaAutoSyncService:
         self._last_error: Optional[str] = None
         self._ingested_count: int = 0
         self._skipped_count: int = 0
+        self._cached_available_times: List[str] = []
+        self._cached_catalog_generated_at: Optional[str] = None
 
     def _validate_dataset_id(self, dataset_id: str) -> None:
         if dataset_id != GEOSCFProvider.DATASET_ID:
@@ -98,12 +101,12 @@ class NasaAutoSyncService:
         """Returns current live sync status and available local/archive/catalog timestamps."""
         self._validate_dataset_id(dataset_id)
         sync_mode = self.resolve_sync_mode()
-        available_times = GEOSCFProvider().list_available_times()
-        catalog_meta = catalog_grid_service.get_catalog_meta()
-        catalog_generated_at = catalog_meta.get("generated_at")
-        latest_ts = available_times[-1] if available_times else None
 
         if sync_mode == "catalog_readonly":
+            available_times = GEOSCFProvider().list_available_times()
+            catalog_meta = catalog_grid_service.get_catalog_meta()
+            catalog_generated_at = catalog_meta.get("generated_at")
+            latest_ts = available_times[-1] if available_times else None
             return DatasetSyncStatus(
                 datasetId=dataset_id,
                 state="completed" if available_times else "idle",
@@ -120,6 +123,30 @@ class NasaAutoSyncService:
             )
 
         with self._lock:
+            if self._state in ("probing", "downloading", "indexing"):
+                return DatasetSyncStatus(
+                    datasetId=dataset_id,
+                    state=self._state,  # type: ignore[arg-type]
+                    progressCompleted=self._progress_completed,
+                    progressTotal=self._progress_total,
+                    latestTimestampUtc=self._latest_timestamp_utc,
+                    availableTimes=list(self._cached_available_times),
+                    lastSyncedAt=self._last_synced_at,
+                    lastError=self._last_error,
+                    ingestedCount=self._ingested_count,
+                    skippedCount=self._skipped_count,
+                    syncMode="local_write",
+                    catalogGeneratedAt=self._cached_catalog_generated_at,
+                )
+
+        available_times = GEOSCFProvider().list_available_times()
+        catalog_meta = catalog_grid_service.get_catalog_meta()
+        catalog_generated_at = catalog_meta.get("generated_at")
+        latest_ts = available_times[-1] if available_times else None
+
+        with self._lock:
+            self._cached_available_times = list(available_times)
+            self._cached_catalog_generated_at = catalog_generated_at
             return DatasetSyncStatus(
                 datasetId=dataset_id,
                 state=self._state,  # type: ignore[arg-type]
@@ -166,7 +193,13 @@ class NasaAutoSyncService:
             logger.info("NASA Auto-Sync already in progress; returning current status.")
             return self.get_status(dataset_id)
 
+        available_times = GEOSCFProvider().list_available_times()
+        catalog_generated_at = catalog_grid_service.get_catalog_meta().get("generated_at")
         with self._lock:
+            self._cached_available_times = list(available_times)
+            self._cached_catalog_generated_at = catalog_generated_at
+            if available_times:
+                self._latest_timestamp_utc = available_times[-1]
             self._state = "probing"
             self._progress_completed = 0
             self._progress_total = target_count
@@ -250,12 +283,35 @@ class NasaAutoSyncService:
         reference_dt = _parse_utc_datetime(end_utc)
         anchor = latest_midpoint_utc(reference_dt)
 
+        # Fast persistent HEAD probe to jump past unpublished NASA edge hours before GET downloads
+        start_offset = 0
+        try:
+            with geos_cf_module.httpx.Client(timeout=min(provider.timeout_seconds, 8), follow_redirects=True) as probe_client:
+                for probe_offset in range(max_probe_hours):
+                    probe_dt = anchor - timedelta(hours=probe_offset)
+                    expected_path = archive_dir / provider.format_granule_filename(probe_dt)
+                    remote_url = provider.build_remote_url(probe_dt)
+                    if self._is_cached_with_valid_receipt(expected_path, remote_url):
+                        start_offset = probe_offset
+                        break
+                    try:
+                        resp = probe_client.head(remote_url)
+                        if resp.status_code == 200 or resp.status_code == 405:
+                            start_offset = probe_offset
+                            break
+                    except Exception:
+                        continue
+                else:
+                    start_offset = max_probe_hours
+        except Exception:
+            start_offset = 0
+
         selected: List[Path] = []
         seen_paths: set[Path] = set()
         ingested_count = 0
         skipped_count = 0
 
-        offset = 0
+        offset = start_offset
         while offset < max_probe_hours and len(selected) < target_count:
             probe_dt = anchor - timedelta(hours=offset)
             iso_ts = probe_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -292,7 +348,10 @@ class NasaAutoSyncService:
         if not selected:
             # Check if we still have local/archive granules available offline
             existing_times = GEOSCFProvider().list_available_times()
+            catalog_generated_at = catalog_grid_service.get_catalog_meta().get("generated_at")
             with self._lock:
+                self._cached_available_times = list(existing_times)
+                self._cached_catalog_generated_at = catalog_generated_at
                 self._state = "error"
                 self._last_error = (
                     f"No verified NASA GEOS-CF granules discovered within {max_probe_hours} hours of "
@@ -344,8 +403,11 @@ class NasaAutoSyncService:
         app_cache.invalidate_dataset(GEOSCFProvider.DATASET_ID)
 
         available_times = GEOSCFProvider().list_available_times()
+        catalog_generated_at = catalog_grid_service.get_catalog_meta().get("generated_at")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._lock:
+            self._cached_available_times = list(available_times)
+            self._cached_catalog_generated_at = catalog_generated_at
             self._state = "completed"
             self._progress_completed = len(selected)
             self._latest_timestamp_utc = available_times[-1] if available_times else None
