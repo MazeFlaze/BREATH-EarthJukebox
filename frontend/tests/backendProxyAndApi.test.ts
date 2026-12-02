@@ -330,6 +330,8 @@ describe("Frontend Runtime Proxy & Fullstack API Wiring Tests", () => {
               lastError: null,
               ingestedCount: 2,
               skippedCount: 6,
+              syncMode: "catalog_readonly",
+              catalogGeneratedAt: "2026-11-16T00:00:00Z",
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
@@ -365,10 +367,18 @@ describe("Frontend Runtime Proxy & Fullstack API Wiring Tests", () => {
       assert.equal(triggered?.state, "probing");
       assert.equal(calls[0]?.url, "/api/v1/datasets/geos-cf-v2-aqc/sync");
       assert.equal(calls[0]?.method, "POST");
+      assert.deepEqual(calls[0]?.body, {
+        latestHours: 8,
+        stepHours: 3,
+        scientificOnly: true,
+        background: true,
+      });
 
       const status = await fetchDatasetSyncStatus("geos-cf-v2-aqc");
       assert.equal(status?.state, "completed");
       assert.equal(status?.latestTimestampUtc, "2026-11-14T08:30:00Z");
+      assert.equal(status?.syncMode, "catalog_readonly");
+      assert.equal(status?.catalogGeneratedAt, "2026-11-16T00:00:00Z");
 
       const datasets = await fetchDatasets();
       assert.equal(datasets?.[0]?.id, "geos-cf-v2-aqc");

@@ -309,7 +309,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       const initial = await triggerDatasetSync("geos-cf-v2-aqc", {
         latestHours: 8,
         stepHours: 3,
-        scientificOnly: false,
+        scientificOnly: true,
         background: true,
       });
       if (!initial) {
