@@ -2,7 +2,7 @@ name: Sync Verified GEOS-CF Catalog to Azure Files
 
 on:
   schedule:
-    - cron: "15 */12 * * *"
+    - cron: "37 3,15 * * *"
   workflow_dispatch:
     inputs:
       latest_hours:
@@ -290,6 +290,11 @@ jobs:
             echo "::warning ::breathe-backend not found; skipping live endpoint smoke check."
             exit 0
           fi
+
+          curl -fsS -X POST --retry 3 --retry-delay 5 \
+            -H "Content-Type: application/json" \
+            -d '{"scientificOnly":true,"background":false}' \
+            "https://${BACKEND_FQDN}/api/v1/datasets/geos-cf-v2-aqc/sync" >/dev/null || true
 
           CATALOG_JSON=$(curl -fsS --retry 3 --retry-delay 5 "https://${BACKEND_FQDN}/api/v1/scientific/catalog")
           READY_COUNT=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("ready_count", 0))' <<< "${CATALOG_JSON}")

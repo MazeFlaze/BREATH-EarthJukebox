@@ -214,10 +214,12 @@ jobs:
           CATALOG_SHARE_NAME="geos-cf-catalog"
           CATALOG_MOUNT_PATH="/app/data/geos-cf-catalog"
           CATALOG_STORAGE_READY="false"
+          STORAGE_ACCOUNT=""
+          STORAGE_KEY=""
           ENV_LOCATION=$(az containerapp env show --name "${ENVIRONMENT_NAME}" --resource-group "${RESOURCE_GROUP}" --query location -o tsv 2>/dev/null || echo "${LOCATION}")
           if STORAGE_ACCOUNT=$(bash ./scripts/ensure-azure-catalog-storage.sh "${RESOURCE_GROUP}" "${ENV_LOCATION}" "${CATALOG_SHARE_NAME}"); then
             STORAGE_KEY=$(az storage account keys list --account-name "${STORAGE_ACCOUNT}" --resource-group "${RESOURCE_GROUP}" --query "[0].value" -o tsv)
-            if az containerapp env storage set \
+            if STORAGE_SET_ERR=$(az containerapp env storage set \
               --name "${ENVIRONMENT_NAME}" \
               --resource-group "${RESOURCE_GROUP}" \
               --storage-name "${CATALOG_SHARE_NAME}" \
@@ -225,11 +227,15 @@ jobs:
               --azure-file-account-key "${STORAGE_KEY}" \
               --azure-file-share-name "${CATALOG_SHARE_NAME}" \
               --access-mode ReadOnly \
-              --output none; then
+              --output none 2>&1); then
               CATALOG_STORAGE_READY="true"
+            elif grep -q "ExpressEnvironmentResourceNotSupported" <<< "${STORAGE_SET_ERR}"; then
+              echo "Container Apps Environment '${ENVIRONMENT_NAME}' is Express mode (SMB mounts unsupported); configuring direct Azure Files HTTPS reader."
+            else
+              echo "::warning ::Could not attach Azure File Share storage to environment '${ENVIRONMENT_NAME}': ${STORAGE_SET_ERR}"
             fi
           fi
-          if [ "${CATALOG_STORAGE_READY}" != "true" ]; then
+          if [ "${CATALOG_STORAGE_READY}" != "true" ] && [ -z "${STORAGE_KEY}" ]; then
             echo "::warning ::Could not provision Azure File Share '${CATALOG_SHARE_NAME}' in '${RESOURCE_GROUP}'. Deploying backend without catalog mount (register Microsoft.Storage or set vars.AZURE_STORAGE_ACCOUNT and re-run)."
           fi
 
@@ -240,6 +246,7 @@ jobs:
 
           BACKEND_SECRET_ARGS=()
           BACKEND_DB_ENV_ARGS=()
+          BACKEND_STORAGE_ENV_ARGS=()
           if [ -n "${DATABASE_URL}" ]; then
             BACKEND_SECRET_ARGS+=("database-url=${DATABASE_URL}")
             BACKEND_DB_ENV_ARGS+=("DATABASE_URL=secretref:database-url")
@@ -247,6 +254,14 @@ jobs:
           if [ -n "${DATABASE_URL_UNPOOLED}" ]; then
             BACKEND_SECRET_ARGS+=("database-url-unpooled=${DATABASE_URL_UNPOOLED}")
             BACKEND_DB_ENV_ARGS+=("DATABASE_URL_UNPOOLED=secretref:database-url-unpooled")
+          fi
+          if [ -n "${STORAGE_ACCOUNT}" ] && [ -n "${STORAGE_KEY}" ]; then
+            BACKEND_SECRET_ARGS+=("azure-storage-key=${STORAGE_KEY}")
+            BACKEND_STORAGE_ENV_ARGS+=(
+              "AZURE_STORAGE_ACCOUNT=${STORAGE_ACCOUNT}"
+              "AZURE_CATALOG_SHARE_NAME=${CATALOG_SHARE_NAME}"
+              "AZURE_STORAGE_KEY=secretref:azure-storage-key"
+            )
           fi
 
           if az containerapp show --name "${BACKEND_APP}" --resource-group "${RESOURCE_GROUP}" > /dev/null 2>&1; then
@@ -264,6 +279,7 @@ jobs:
               --image "${BACKEND_IMAGE}" \
               --set-env-vars \
                 ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
+                ${BACKEND_STORAGE_ENV_ARGS[@]+"${BACKEND_STORAGE_ENV_ARGS[@]}"} \
                 CORS_ORIGINS="${EFFECTIVE_CORS}" \
                 HOST="0.0.0.0" \
                 PORT="8000" \
@@ -292,6 +308,7 @@ jobs:
               ${BACKEND_SECRET_ARGS:+--secrets "${BACKEND_SECRET_ARGS[@]}"} \
               --env-vars \
                 ${BACKEND_DB_ENV_ARGS[@]+"${BACKEND_DB_ENV_ARGS[@]}"} \
+                ${BACKEND_STORAGE_ENV_ARGS[@]+"${BACKEND_STORAGE_ENV_ARGS[@]}"} \
                 CORS_ORIGINS="${EFFECTIVE_CORS}" \
                 HOST="0.0.0.0" \
                 PORT="8000" \
