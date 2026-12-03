@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, List, Literal, Optional, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -64,6 +65,15 @@ class Settings(BaseSettings):
     CACHE_ENABLED: bool = True
     CACHE_TTL_SECONDS: int = 3600
     CACHE_MAX_SIZE: int = 1000
+
+    # Optional Azure File Share HTTPS Reader (for ACA Express environments without SMB volume mounts)
+    AZURE_STORAGE_ACCOUNT: Optional[str] = None
+    AZURE_STORAGE_KEY: Optional[str] = None
+    AZURE_CATALOG_SHARE_NAME: str = "geos-cf-catalog"
+    CATALOG_REMOTE_CACHE_DIR: Path = Path(tempfile.gettempdir()) / "breathe-geos-cf-catalog"
+    CATALOG_REMOTE_CACHE_MAX_MB: int = 256
+    CATALOG_INDEX_TTL_SECONDS: int = 60
+    AZURE_FILES_TIMEOUT_SECONDS: int = 15
 
     # CORS Allowed Origins (accepts JSON array or comma-separated string in env)
     CORS_ORIGINS: Union[List[str], str] = [
