@@ -119,11 +119,11 @@ docker compose up --build
 
 ## 5. Tự Động Đồng Bộ Dữ Liệu NASA GEOS-CF v2 (Cron 12h / 48h Azure / 15d Neon)
 
-- Workflow [`.github/workflows/sync-verified-catalog.yml`](../.github/workflows/sync-verified-catalog.yml) chạy tự động **12 tiếng/lần** (`15 */12 * * *` UTC) và hỗ trợ chạy tay (`workflow_dispatch`):
+- Workflow [`.github/workflows/sync-verified-catalog.yml`](../.github/workflows/sync-verified-catalog.yml) chạy tự động **12 tiếng/lần** (`37 3,15 * * *` UTC — lệch giờ cao điểm) và hỗ trợ chạy tay (`workflow_dispatch`):
   1. Kiểm tra Smart Delta bằng HTTP `HEAD` tới NASA NCCS DataShare; nếu không có giờ mới hơn `index.json` trên Azure File Share thì thoát sớm (<30s).
   2. Tải tối đa **24 giờ gần nhất** chưa có trên remote, xuất lưới khoa học (`--scientific-only`), gộp vào `index.json` hiện có và giữ cửa sổ trượt **48 giờ gần nhất** (~1.2 GB / quota 10 GiB của Azure File Share), sau đó mới xóa các thư mục `<sha256>` cũ hơn 48h.
   3. Khi secret `DATABASE_URL` được cấu hình, đồng bộ mẫu của 10 thành phố preset vào Neon PostgreSQL và dọn bản ghi cũ hơn **15 ngày** để luôn nằm gọn trong Free Tier 0.5 GiB.
-  4. Container `breathe-backend` chạy với `NASA_SYNC_MODE=catalog_readonly` và `NASA_AUTO_SYNC_ENABLED=False`, đọc trực tiếp từ Azure File Share ReadOnly qua `CatalogGridService` mà không tải file vào ephemeral disk.
+  4. Container `breathe-backend` chạy với `NASA_SYNC_MODE=catalog_readonly` và `NASA_AUTO_SYNC_ENABLED=False`: nếu chạy trên Standard Environment có gắn ReadOnly Azure File Share `/app/data/geos-cf-catalog` thì đọc trực tiếp từ đĩa mount; nếu chạy trên **Express Environment** (không hỗ trợ SMB mount), `breathe-backend` đọc trực tiếp từ Azure File Share qua HTTPS (`AZURE_STORAGE_ACCOUNT` + `secretref:azure-storage-key` + `AZURE_CATALOG_SHARE_NAME`), kèm cache `index.json` 60s (xóa ngay khi gọi `Refresh NASA`) và bộ nhớ đệm LRU `/tmp` tối đa 256 MB.
 
 ---
 
