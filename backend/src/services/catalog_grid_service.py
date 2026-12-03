@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from ..api.schemas.geos_cf_catalog_schema import CatalogEntry, GeosCfCatalog
 from ..core.config import settings
+from .azure_files_catalog_client import azure_files_catalog_client
 from .scientific_catalog_service import ScientificCatalog
 
 __all__ = ["CatalogGridService", "catalog_grid_service"]
@@ -67,20 +68,28 @@ class CatalogGridService:
         return Path(settings.GEOS_CF_CATALOG_ROOT).resolve()
 
     def invalidate(self) -> None:
-        """Clears the cached index.json snapshot so the next read re-validates from disk."""
+        """Clears cached index.json snapshots so the next read re-validates from disk or Azure Files."""
+        azure_files_catalog_client.invalidate()
         with self._lock:
             self._cached_key = None
             self._cached_catalog = None
 
     def read_catalog_safe(self) -> Optional[GeosCfCatalog]:
-        """Reads and validates index.json from GEOS_CF_CATALOG_ROOT, returning None if absent/invalid."""
+        """Reads and validates index.json from GEOS_CF_CATALOG_ROOT or Azure Files, returning None if absent/invalid."""
         root = self._catalog_root()
         index_path = root / "index.json"
         try:
             stat = index_path.stat()
         except OSError:
-            self.invalidate()
-            return None
+            if not azure_files_catalog_client.is_configured():
+                with self._lock:
+                    self._cached_key = None
+                    self._cached_catalog = None
+                return None
+            try:
+                return ScientificCatalog(root).read()
+            except (HTTPException, FileNotFoundError, ValueError, OSError):
+                return None
 
         cache_key = (str(root), stat.st_mtime_ns, stat.st_size)
         with self._lock:
