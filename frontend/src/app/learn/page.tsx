@@ -15,8 +15,9 @@ import { MapArtworkThumbnail } from "@/components/breathe/MapArtworkThumbnail";
 import { CustomSelect, DataBadge, SiteFooter } from "@/components/breathe/SharedUI";
 import { AudioTransport, RhythmGrid, Waveform } from "@/components/breathe/SoundVisuals";
 import { useBreathe } from "@/context/BreatheContext";
-import { galleryWorks, observations } from "@/lib/breatheData";
-import { samplePointSeries } from "@/lib/geosCfRaster";
+import { formatUtc, galleryWorks, observations, timeSlots } from "@/lib/breatheData";
+import { samplePointSeriesDetailed, type PointSeriesResult } from "@/lib/geosCfRaster";
+import { fetchDatasetAvailability } from "@/services/backendApi";
 import { sonificationService } from "@/services/sonificationService";
 import type { AudioCompositionSpec, SonificationMapping } from "@/types/breathe";
 
@@ -36,6 +37,37 @@ interface ComparisonProfile {
 
 const JULY_X_LABELS = ["Jul 1", "Jul 8", "Jul 15", "Jul 22", "Jul 31"] as const;
 const UTC_X_LABELS = ["00:30Z", "06:30Z", "12:30Z", "18:30Z", "21:30Z"] as const;
+
+interface LiveUtcWindow {
+  start: string;
+  end: string;
+}
+
+function deriveLatest24hWindow(times?: readonly string[] | null): LiveUtcWindow | undefined {
+  if (!Array.isArray(times) || times.length === 0) return undefined;
+  const sorted = Array.from(new Set(times)).sort();
+  const latestMs = Date.parse(sorted[sorted.length - 1] ?? "");
+  const recentWindow = Number.isFinite(latestMs)
+    ? sorted.filter((ts) => {
+        const ms = Date.parse(ts);
+        return Number.isFinite(ms) && latestMs - ms <= 24 * 3600 * 1000;
+      })
+    : sorted;
+  const sourceWindow = recentWindow.length >= 2 ? recentWindow : sorted.slice(-8);
+  const start = sourceWindow[0];
+  const end = sourceWindow[sourceWindow.length - 1];
+  return start && end ? { start, end } : undefined;
+}
+
+function buildUtcXLabels(timestamps?: readonly string[] | null): readonly string[] {
+  if (!timestamps || timestamps.length < 2) return UTC_X_LABELS;
+  const last = timestamps.length - 1;
+  return Array.from({ length: 5 }, (_, idx) => {
+    const pos = Math.min(last, Math.round((idx / 4) * last));
+    const ts = timestamps[pos] ?? "";
+    return ts.length >= 16 ? `${ts.slice(11, 16)}Z` : ts;
+  });
+}
 
 function getStationFallbackSeries(value: number): number[] {
   return Array.from({ length: 8 }, () => Number(value.toFixed(1)));
@@ -69,7 +101,7 @@ const COMPARISON_PROFILES: ComparisonProfile[] = [
   ...observations.map((obs) => ({
     id: obs.id,
     title: obs.coordinates.regionName,
-    subtitle: `NASA GEOS-CF v2 · ${obs.timestamp.slice(11, 16)}Z (${obs.timestamp.slice(0, 10)})`,
+    subtitle: `NASA GEOS-CF v2 · ${formatUtc(obs.timestamp)}`,
     label: `${obs.coordinates.regionName} (NASA GEOS-CF v2)`,
     value: Number(obs.value.toFixed(1)),
     unit: obs.unit,
@@ -164,33 +196,48 @@ function MiniSeriesChart({
 function useSampledStationSeries(
   coordinates: { lat: number; lon: number } | undefined,
   fallbackValue: number,
-  enabled: boolean
-): number[] {
-  const [sampled, setSampled] = useState<number[] | null>(null);
+  enabled: boolean,
+  liveWindow?: LiveUtcWindow
+): {
+  series: number[];
+  timestamps: string[] | null;
+  sourceKind: PointSeriesResult["sourceKind"];
+} {
+  const [sampled, setSampled] = useState<PointSeriesResult | null>(null);
 
   useEffect(() => {
     setSampled(null);
     if (!enabled || !coordinates) return;
     let cancelled = false;
-    void samplePointSeries("PM25_RH35", coordinates.lat, coordinates.lon, fallbackValue).then(
-      (series) => {
-        if (!cancelled && series.length > 0) {
-          setSampled(series);
-        }
+    void samplePointSeriesDetailed(
+      "PM25_RH35",
+      coordinates.lat,
+      coordinates.lon,
+      fallbackValue,
+      liveWindow
+    ).then((result) => {
+      if (!cancelled && result.values.length > 0) {
+        setSampled(result);
       }
-    );
+    });
     return () => {
       cancelled = true;
     };
-  }, [enabled, coordinates, fallbackValue]);
+  }, [enabled, coordinates, fallbackValue, liveWindow]);
 
-  return sampled ?? getStationFallbackSeries(fallbackValue);
+  return {
+    series: sampled?.values ?? getStationFallbackSeries(fallbackValue),
+    timestamps: sampled?.timestamps ?? null,
+    sourceKind: sampled?.sourceKind ?? "geos-cf-raster",
+  };
 }
 
 const ExperimentsSandbox = React.memo(function ExperimentsSandbox({
   onApplyToStudio,
+  liveWindow,
 }: {
   onApplyToStudio: (patch: Partial<SonificationMapping>) => void;
+  liveWindow?: LiveUtcWindow;
 }) {
   const [expObsIdx, setExpObsIdx] = useState(0);
   const [expDensity, setExpDensity] = useState(0.68);
@@ -198,11 +245,20 @@ const ExperimentsSandbox = React.memo(function ExperimentsSandbox({
   const [expTempo, setExpTempo] = useState(96);
 
   const activeObs = observations[expObsIdx] ?? observations[0];
-  const sampledSeries = useSampledStationSeries(
+  const { series: sampledSeries, sourceKind, timestamps } = useSampledStationSeries(
     activeObs.coordinates,
     activeObs.value,
-    true
+    true,
+    liveWindow
   );
+  const latestLiveValue =
+    sourceKind === "backend-temporal" && sampledSeries.length > 0
+      ? sampledSeries[sampledSeries.length - 1]!
+      : activeObs.value;
+  const activeUtcLabel =
+    sourceKind === "backend-temporal" && timestamps && timestamps.length > 0
+      ? formatUtc(timestamps[timestamps.length - 1]!)
+      : formatUtc(activeObs.timestamp);
 
   const sandboxSpec = useMemo<AudioCompositionSpec>(
     () => ({
@@ -257,7 +313,9 @@ const ExperimentsSandbox = React.memo(function ExperimentsSandbox({
             value={String(expObsIdx)}
             options={observations.map((obs, idx) => ({
               value: String(idx),
-              label: `${obs.coordinates.regionName} — ${obs.value.toFixed(1)} ${obs.unit}`,
+              label: liveWindow
+                ? obs.coordinates.regionName
+                : `${obs.coordinates.regionName} — ${obs.value.toFixed(1)} ${obs.unit}`,
             }))}
             onChange={(val) => setExpObsIdx(Number(val))}
             searchPlaceholder="Search station or region..."
@@ -324,7 +382,7 @@ const ExperimentsSandbox = React.memo(function ExperimentsSandbox({
       <div className="b-sound-panel">
         <h2>{activeObs.coordinates.regionName}</h2>
         <p className="b-muted b-tabular" style={{ marginBottom: 12 }}>
-          Surface PM2.5: {activeObs.value.toFixed(1)} {activeObs.unit}
+          Surface PM2.5: {latestLiveValue.toFixed(1)} {activeObs.unit} · {activeUtcLabel}
         </p>
         <AudioTransport title={`${activeObs.coordinates.regionName} sandbox`} spec={sandboxSpec} />
         <Waveform spec={sandboxSpec} />
@@ -336,32 +394,84 @@ const ExperimentsSandbox = React.memo(function ExperimentsSandbox({
   );
 });
 
+function resolveLiveProfile(
+  profile: ComparisonProfile,
+  sampled: { series: number[]; timestamps: string[] | null; sourceKind: PointSeriesResult["sourceKind"] }
+): ComparisonProfile {
+  if (
+    profile.isIllustrative ||
+    sampled.sourceKind !== "backend-temporal" ||
+    sampled.series.length === 0 ||
+    !sampled.timestamps ||
+    sampled.timestamps.length === 0
+  ) {
+    return profile;
+  }
+  const latestValue = sampled.series[sampled.series.length - 1] ?? profile.value;
+  const latestTs = sampled.timestamps[sampled.timestamps.length - 1];
+  return {
+    ...profile,
+    value: latestValue,
+    subtitle: latestTs ? `NASA GEOS-CF v2 · ${formatUtc(latestTs)}` : profile.subtitle,
+    badge: latestValue > 75 ? "Elevated" : latestValue > 35 ? "Moderate" : "Lower",
+    xLabels: buildUtcXLabels(sampled.timestamps),
+  };
+}
+
 export default function LearnPage() {
   const router = useRouter();
-  const { updateMapping, loadWorkContext } = useBreathe();
+  const { updateMapping, loadWorkContext, availableTimestamps } = useBreathe();
 
   const [tab, setTab] = useState<"lessons" | "experiments" | "concepts">("lessons");
   const [cityAId, setCityAId] = useState<string>("beijing-lesson");
   const [cityBId, setCityBId] = useState<string>("vancouver-lesson");
   const [activeAB, setActiveAB] = useState<"a" | "b">("a");
   const [quizAnswer, setQuizAnswer] = useState<string | null>(null);
+  const [remoteTimes, setRemoteTimes] = useState<string[] | null>(null);
 
-  const cityA = COMPARISON_PROFILES.find((c) => c.id === cityAId) ?? COMPARISON_PROFILES[0];
-  const cityB = COMPARISON_PROFILES.find((c) => c.id === cityBId) ?? COMPARISON_PROFILES[1];
+  useEffect(() => {
+    let cancelled = false;
+    void fetchDatasetAvailability("geos-cf-v2-aqc").then((avail) => {
+      if (!cancelled && avail && avail.availableTimes.length > 0) {
+        setRemoteTimes(avail.availableTimes);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const sampledCityASeries = useSampledStationSeries(
-    cityA.coordinates,
-    cityA.value,
-    tab === "lessons" && !cityA.isIllustrative
+  const liveWindow = useMemo(() => {
+    const candidate =
+      remoteTimes && remoteTimes.length > 0
+        ? remoteTimes
+        : availableTimestamps.some((ts) => !timeSlots.includes(ts))
+          ? availableTimestamps
+          : null;
+    return deriveLatest24hWindow(candidate);
+  }, [remoteTimes, availableTimestamps]);
+
+  const rawCityA = COMPARISON_PROFILES.find((c) => c.id === cityAId) ?? COMPARISON_PROFILES[0];
+  const rawCityB = COMPARISON_PROFILES.find((c) => c.id === cityBId) ?? COMPARISON_PROFILES[1];
+
+  const sampledA = useSampledStationSeries(
+    rawCityA.coordinates,
+    rawCityA.value,
+    tab === "lessons" && !rawCityA.isIllustrative,
+    liveWindow
   );
-  const sampledCityBSeries = useSampledStationSeries(
-    cityB.coordinates,
-    cityB.value,
-    tab === "lessons" && !cityB.isIllustrative
+  const sampledB = useSampledStationSeries(
+    rawCityB.coordinates,
+    rawCityB.value,
+    tab === "lessons" && !rawCityB.isIllustrative,
+    liveWindow
   );
 
-  const cityASeries = cityA.isIllustrative ? cityA.series : sampledCityASeries;
-  const cityBSeries = cityB.isIllustrative ? cityB.series : sampledCityBSeries;
+  const cityA = useMemo(() => resolveLiveProfile(rawCityA, sampledA), [rawCityA, sampledA]);
+  const cityB = useMemo(() => resolveLiveProfile(rawCityB, sampledB), [rawCityB, sampledB]);
+
+  const cityASeries = cityA.isIllustrative ? cityA.series : sampledA.series;
+  const cityBSeries = cityB.isIllustrative ? cityB.series : sampledB.series;
 
   const specA = useMemo(() => buildProfileSpec(cityA, cityASeries), [cityA, cityASeries]);
   const specB = useMemo(() => buildProfileSpec(cityB, cityBSeries), [cityB, cityBSeries]);
@@ -584,7 +694,7 @@ export default function LearnPage() {
       )}
 
       {tab === "experiments" && (
-        <ExperimentsSandbox onApplyToStudio={applySandboxToStudio} />
+        <ExperimentsSandbox onApplyToStudio={applySandboxToStudio} liveWindow={liveWindow} />
       )}
 
       {tab === "concepts" && (
