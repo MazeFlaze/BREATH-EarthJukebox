@@ -265,6 +265,72 @@ function smoothDisplayNorms(norms, width, height) {
 }
 
 /**
+ * Decodes quantized uint8 scalar bytes (0..254 normalized [0, 1], 255 = NaN/masked) into Float32Array (-1 = masked).
+ * @param {Uint8Array} bytes
+ * @param {number} width
+ * @param {number} height
+ */
+function decodeQuantizedUint8Grid(bytes, width, height) {
+  const total = width * height;
+  const norms = new Float32Array(total);
+  for (let i = 0; i < total; i += 1) {
+    const b = bytes[i];
+    norms[i] = b === 255 ? -1 : b / 254;
+  }
+  return norms;
+}
+
+/**
+ * Fetches live uint8 scalar grid from backend /datasets/{id}/raster and smooths for MapLibre rendering,
+ * falling back cleanly to bundled offline PNGs whenever backend is offline or missing the timestamp.
+ * @param {string} rasterUrl
+ * @param {string} fallbackImageUrl
+ * @param {string} cmap
+ */
+function getLiveScalarGrid(rasterUrl, fallbackImageUrl, cmap) {
+  const safeRasterUrl = new URL(rasterUrl, self.location.origin).href;
+  const key = `live::${safeRasterUrl}::${cmap}`;
+  const existing = scalarGridCache.get(key);
+  if (existing) {
+    scalarGridCache.delete(key);
+    scalarGridCache.set(key, existing);
+    return existing;
+  }
+
+  if (scalarGridCache.size >= MAX_SCALAR_GRID_CACHE) {
+    const oldest = scalarGridCache.keys().next().value;
+    if (oldest !== undefined) scalarGridCache.delete(oldest);
+  }
+
+  const promise = (async () => {
+    try {
+      const response = await fetch(safeRasterUrl, {
+        headers: { Accept: "application/octet-stream" },
+      });
+      if (response.ok) {
+        const width = Number(response.headers.get("x-grid-width") ?? "0");
+        const height = Number(response.headers.get("x-grid-height") ?? "0");
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (width > 0 && height > 0 && bytes.length === width * height) {
+          const rawNorms = decodeQuantizedUint8Grid(bytes, width, height);
+          const smoothedNorms = smoothDisplayNorms(rawNorms, width, height);
+          return { width, height, norms: smoothedNorms, vertexAligned: true };
+        }
+      }
+    } catch {
+      // Fall through cleanly to offline bundled PNG raster
+    }
+    return fallbackImageUrl ? getDisplayScalarGrid(fallbackImageUrl, cmap) : null;
+  })().catch((err) => {
+    scalarGridCache.delete(key);
+    throw err;
+  });
+
+  scalarGridCache.set(key, promise);
+  return promise;
+}
+
+/**
  * Decodes each (imageUrl, cmap) display frame once into a compact normalized Float32Array (-1 masked)
  * so Mercator overlay tiles only perform O(1) bilinear scalar interpolation per pixel.
  */
@@ -307,8 +373,12 @@ function getDisplayScalarGrid(imageUrl, cmap) {
 }
 
 function sampleScalarSmooth(grid, lat, lon) {
-  const x = (((((lon + 180) % 360) + 360) % 360) / 360) * grid.width - 0.5;
-  const y = Math.max(0, Math.min(grid.height - 1, ((90 - lat) / 180) * grid.height - 0.5));
+  const lonNorm = ((((lon + 180) % 360) + 360) % 360) / 360;
+  const latNorm = Math.max(0, Math.min(1, (90 - lat) / 180));
+  const x = grid.vertexAligned ? lonNorm * grid.width : lonNorm * grid.width - 0.5;
+  const y = grid.vertexAligned
+    ? Math.max(0, Math.min(grid.height - 1, latNorm * Math.max(1, grid.height - 1)))
+    : Math.max(0, Math.min(grid.height - 1, latNorm * grid.height - 0.5));
   const x0 = Math.floor(x);
   const y0 = Math.floor(y);
   const fx = x - x0;
@@ -479,8 +549,10 @@ async function renderBaseTile(z, x, y) {
   return { empty: false, out };
 }
 
-async function renderOverlayTile(imageUrl, cmap, z, x, y) {
-  const grid = await getDisplayScalarGrid(imageUrl, cmap);
+async function renderOverlayTile(imageUrl, cmap, z, x, y, rasterUrl) {
+  const grid = rasterUrl
+    ? await getLiveScalarGrid(rasterUrl, imageUrl, cmap)
+    : await getDisplayScalarGrid(imageUrl, cmap);
   if (!grid) return { empty: true, out: null };
 
   const out = new Uint8ClampedArray(TILE_SIZE * TILE_SIZE * 4);
@@ -539,14 +611,18 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "preloadOverlay") {
-    if (typeof msg.imageUrl === "string" && typeof msg.cmap === "string") {
-      getDisplayScalarGrid(msg.imageUrl, msg.cmap).catch(() => undefined);
+    if (typeof msg.cmap === "string") {
+      if (typeof msg.rasterUrl === "string" && msg.rasterUrl) {
+        getLiveScalarGrid(msg.rasterUrl, typeof msg.imageUrl === "string" ? msg.imageUrl : "", msg.cmap).catch(() => undefined);
+      } else if (typeof msg.imageUrl === "string") {
+        getDisplayScalarGrid(msg.imageUrl, msg.cmap).catch(() => undefined);
+      }
     }
     return;
   }
 
   if (msg.type !== "renderTile") return;
-  const { id, kind, z, x, y, cmap, imageUrl } = msg;
+  const { id, kind, z, x, y, cmap, imageUrl, rasterUrl } = msg;
 
   try {
     if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y)) {
@@ -564,7 +640,14 @@ self.onmessage = async (event) => {
     }
 
     if (kind === "overlay" && typeof imageUrl === "string" && typeof cmap === "string") {
-      const result = await renderOverlayTile(imageUrl, cmap, z, x, y);
+      const result = await renderOverlayTile(
+        imageUrl,
+        cmap,
+        z,
+        x,
+        y,
+        typeof rasterUrl === "string" ? rasterUrl : undefined
+      );
       if (result.empty || !result.out) {
         self.postMessage({ id, status: "ok", empty: true });
         return;

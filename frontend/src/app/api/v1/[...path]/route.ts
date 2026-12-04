@@ -19,6 +19,18 @@ const HOP_BY_HOP_HEADERS = new Set([
   "content-length",
 ]);
 
+const PASSTHROUGH_RESPONSE_HEADERS = [
+  "content-type",
+  "cache-control",
+  "etag",
+  "x-grid-width",
+  "x-grid-height",
+  "x-source-timestamp",
+  "x-source-sha256",
+  "x-variable",
+  "x-stride",
+] as const;
+
 async function proxyRequest(
   request: NextRequest,
   context: { params: { path: string[] } }
@@ -49,11 +61,20 @@ async function proxyRequest(
     });
 
     const responseHeaders = new Headers();
-    const contentType = upstream.headers.get("content-type");
-    if (contentType) {
-      responseHeaders.set("content-type", contentType);
+    for (const headerName of PASSTHROUGH_RESPONSE_HEADERS) {
+      const value = upstream.headers.get(headerName);
+      if (value !== null) {
+        responseHeaders.set(headerName, value);
+      }
     }
     responseHeaders.set("x-breathe-proxy-upstream", resolveProxyBackendBase());
+
+    if (upstream.status === 304 || upstream.status === 204) {
+      return new NextResponse(null, {
+        status: upstream.status,
+        headers: responseHeaders,
+      });
+    }
 
     const payload = await upstream.arrayBuffer();
     return new NextResponse(payload, {
