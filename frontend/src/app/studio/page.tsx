@@ -84,6 +84,7 @@ export default function StudioPage() {
     regionStats,
     backendStatus,
     availableTimestamps,
+    hasLiveTimestamps,
     refreshBackendConnection,
     setActiveLayer,
     getLayerRestriction,
@@ -112,11 +113,14 @@ export default function StudioPage() {
   const compositionSpec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
   const fittedZoom = useMemo(() => zoomForBounds(selection.bounds), [selection.bounds]);
   const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
+  const activeUtcTimestamp = activeTimeSlots[timeIndex] ?? activeTimeSlots[0] ?? timeSlots[0];
+  const liveRasterTimestamp = hasLiveTimestamps ? activeUtcTimestamp : undefined;
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
-    prefetchOverlayFrame(activeLayer, (timeIndex + 1) % activeTimeSlots.length);
-  }, [timelinePlaying, activeLayer, timeIndex, scientific.enabled, activeTimeSlots.length]);
+    const nextIdx = (timeIndex + 1) % activeTimeSlots.length;
+    prefetchOverlayFrame(activeLayer, nextIdx, hasLiveTimestamps ? activeTimeSlots[nextIdx] : undefined);
+  }, [timelinePlaying, activeLayer, timeIndex, scientific.enabled, activeTimeSlots, hasLiveTimestamps]);
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
@@ -362,6 +366,7 @@ export default function StudioPage() {
                 layerVisible={layerVisible}
                 layerOpacity={layerOpacity}
                 timeIndex={timeIndex}
+                timestamp={liveRasterTimestamp}
                 center={selection.center}
                 zoom={Math.max(1.4, fittedZoom)}
                 polygon={selection.polygon}

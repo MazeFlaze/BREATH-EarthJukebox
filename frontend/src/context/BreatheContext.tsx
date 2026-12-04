@@ -147,6 +147,7 @@ interface BreatheContextValue {
   regionSeries: number[];
   backendStatus: BackendConnectionState;
   availableTimestamps: string[];
+  hasLiveTimestamps: boolean;
   nasaSyncStatus: DatasetSyncStatus | null;
   isSyncingNasa: boolean;
   refreshBackendConnection: () => Promise<void>;
@@ -255,6 +256,9 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
 
   const [backendStatus, setBackendStatus] = useState<BackendConnectionState>("checking");
   const [availableTimestamps, setAvailableTimestamps] = useState<string[]>([...timeSlots]);
+  const [hasLiveTimestamps, setHasLiveTimestamps] = useState(false);
+  const hasLiveTimestampsRef = useRef(false);
+  hasLiveTimestampsRef.current = hasLiveTimestamps;
   const [nasaSyncStatus, setNasaSyncStatus] = useState<DatasetSyncStatus | null>(null);
   const [isSyncingNasa, setIsSyncingNasa] = useState(false);
   const [syncEpoch, setSyncEpoch] = useState(0);
@@ -281,6 +285,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
           })
         : sourceWindow;
     setAvailableTimestamps(displaySlots);
+    setHasLiveTimestamps(true);
     setTimeIndex((prev) => Math.max(0, Math.min(displaySlots.length - 1, prev)));
   }, []);
 
@@ -289,16 +294,17 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     resetBackendCircuitBreaker();
     dataService.resetBackendCheck();
     const [health, availability, syncStatus] = await Promise.all([
-      checkBackendHealth(),
-      fetchDatasetAvailability("geos-cf-v2-aqc"),
-      fetchDatasetSyncStatus("geos-cf-v2-aqc"),
+      checkBackendHealth(5000),
+      fetchDatasetAvailability("geos-cf-v2-aqc", 5000),
+      fetchDatasetSyncStatus("geos-cf-v2-aqc", 5000),
       fetchBackendLocations(),
       dataService.getDataset(),
     ]);
     if (syncStatus) {
       setNasaSyncStatus(syncStatus);
     }
-    if (health) {
+    const backendReachable = Boolean(health || availability || syncStatus);
+    if (backendReachable) {
       resetBackendCircuitBreaker();
       setBackendStatus("live");
       if (syncStatus && Array.isArray(syncStatus.availableTimes) && syncStatus.availableTimes.length > 0) {
@@ -429,37 +435,34 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!isMapWorkspace) return;
     let cancelled = false;
-    const cancelIdle = scheduleWhenIdle(() => {
+    void (async () => {
+      const [health, availability, syncStatus] = await Promise.all([
+        checkBackendHealth(5000),
+        fetchDatasetAvailability("geos-cf-v2-aqc", 5000),
+        fetchDatasetSyncStatus("geos-cf-v2-aqc", 5000),
+        fetchBackendLocations(),
+        dataService.getDataset(),
+      ]);
       if (cancelled) return;
-      void (async () => {
-        const [health, availability, syncStatus] = await Promise.all([
-          checkBackendHealth(),
-          fetchDatasetAvailability("geos-cf-v2-aqc"),
-          fetchDatasetSyncStatus("geos-cf-v2-aqc"),
-          fetchBackendLocations(),
-          dataService.getDataset(),
-        ]);
-        if (cancelled) return;
-        if (syncStatus) {
-          setNasaSyncStatus(syncStatus);
+      if (syncStatus) {
+        setNasaSyncStatus(syncStatus);
+      }
+      const backendReachable = Boolean(health || availability || syncStatus);
+      if (backendReachable) {
+        resetBackendCircuitBreaker();
+        setBackendStatus("live");
+        if (syncStatus && Array.isArray(syncStatus.availableTimes) && syncStatus.availableTimes.length > 0) {
+          applyBackendTimes(syncStatus.availableTimes);
+        } else if (availability && availability.availableTimes.length > 0) {
+          applyBackendTimes(availability.availableTimes);
         }
-        if (health) {
-          resetBackendCircuitBreaker();
-          setBackendStatus("live");
-          if (syncStatus && Array.isArray(syncStatus.availableTimes) && syncStatus.availableTimes.length > 0) {
-            applyBackendTimes(syncStatus.availableTimes);
-          } else if (availability && availability.availableTimes.length > 0) {
-            applyBackendTimes(availability.availableTimes);
-          }
-        } else {
-          setBackendStatus("offline");
-        }
-      })();
-    }, 300);
+      } else {
+        setBackendStatus("offline");
+      }
+    })();
 
     return () => {
       cancelled = true;
-      cancelIdle();
     };
   }, [isMapWorkspace, applyBackendTimes]);
 
@@ -695,7 +698,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
 
   // Query live backend / GEOS-CF raster stats only on map workspace routes
   useEffect(() => {
-    if (!isMapWorkspace) return;
+    if (!isMapWorkspace || backendStatus === "checking") return;
     if (!selection.boundaryGeometry && selection.polygon.length < 3) return;
 
     if (activeStatsAbortRef.current) {
@@ -731,6 +734,13 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
           setRegionStats(stats);
           if (stats.sourceKind === "backend-netcdf") {
             setBackendStatus("live");
+            if (!hasLiveTimestampsRef.current) {
+              void fetchDatasetAvailability("geos-cf-v2-aqc", 5000).then((avail) => {
+                if (!controller.signal.aborted && avail && avail.availableTimes.length > 0) {
+                  applyBackendTimes(avail.availableTimes);
+                }
+              });
+            }
           }
         }
       })
@@ -746,6 +756,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     };
   }, [
     isMapWorkspace,
+    backendStatus,
     selection.polygon,
     selection.bounds,
     selection.boundaryGeometry,
@@ -753,6 +764,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     timeIndex,
     availableTimestamps,
     syncEpoch,
+    applyBackendTimes,
   ]);
 
   const initialSeriesSettledRef = useRef(false);
@@ -760,7 +772,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
   // Sample diurnal 8-step atmospheric time series across the current boundary & active variable on map routes.
   // Deferred until idle on initial boot so 8 raster decodes never contend with 3D globe painting.
   useEffect(() => {
-    if (!isMapWorkspace) return;
+    if (!isMapWorkspace || backendStatus === "checking") return;
     if (!selection.boundaryGeometry && selection.polygon.length < 3) return;
 
     if (activeSeriesAbortRef.current) {
@@ -801,6 +813,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
     };
   }, [
     isMapWorkspace,
+    backendStatus,
     selection.polygon,
     selection.boundaryGeometry,
     selection.bounds,
@@ -1204,6 +1217,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       regionSeries,
       backendStatus,
       availableTimestamps,
+      hasLiveTimestamps,
       nasaSyncStatus,
       isSyncingNasa,
       refreshBackendConnection,
@@ -1254,6 +1268,7 @@ export function BreatheProvider({ children }: { children: React.ReactNode }) {
       regionSeries,
       backendStatus,
       availableTimestamps,
+      hasLiveTimestamps,
       nasaSyncStatus,
       isSyncingNasa,
       refreshBackendConnection,

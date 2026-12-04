@@ -74,6 +74,7 @@ export default function ExplorePage() {
     regionStats,
     backendStatus,
     availableTimestamps,
+    hasLiveTimestamps,
     refreshBackendConnection,
     canUndoPolygon,
     canRedoPolygon,
@@ -116,6 +117,7 @@ export default function ExplorePage() {
   const compositionSpec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
   const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
   const activeUtcTimestamp = activeTimeSlots[timeIndex] ?? activeTimeSlots[0] ?? timeSlots[0];
+  const liveRasterTimestamp = hasLiveTimestamps ? activeUtcTimestamp : undefined;
 
   useEffect(() => {
     if (!timelinePlaying || scientific.enabled) return;
@@ -557,6 +559,7 @@ export default function ExplorePage() {
             layerVisible={layerVisible}
             layerOpacity={layerOpacity}
             timeIndex={timeIndex}
+            timestamp={liveRasterTimestamp}
             center={camera.center}
             zoom={camera.zoom}
             onCameraChange={(nextCenter, nextZoom) =>

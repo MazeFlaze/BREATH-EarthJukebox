@@ -50,6 +50,7 @@ export default function RegionPage() {
     mapping,
     regionStats,
     availableTimestamps,
+    hasLiveTimestamps,
     canUndoPolygon,
     canRedoPolygon,
     setTimeIndex,
@@ -74,6 +75,8 @@ export default function RegionPage() {
   const pm25Restriction = getLayerRestriction("PM25_RH35");
   const spec = useMemo(() => buildCompositionSpec(), [buildCompositionSpec]);
   const activeTimeSlots = availableTimestamps.length > 0 ? availableTimestamps : timeSlots;
+  const activeUtcTimestamp = activeTimeSlots[timeIndex] ?? activeTimeSlots[0] ?? timeSlots[0];
+  const liveRasterTimestamp = hasLiveTimestamps ? activeUtcTimestamp : undefined;
 
   useEffect(() => {
     if (didFrameOnMountRef.current) return;
@@ -227,6 +230,7 @@ export default function RegionPage() {
               layerVisible={layerVisible}
               layerOpacity={layerOpacity}
               timeIndex={timeIndex}
+              timestamp={liveRasterTimestamp}
               center={camera.center}
               zoom={camera.zoom}
               onCameraChange={(nextCenter, nextZoom) =>
