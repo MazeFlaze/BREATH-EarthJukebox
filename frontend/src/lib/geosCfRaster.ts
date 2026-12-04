@@ -85,14 +85,64 @@ export interface DecodedRaster {
 const rasterCache = new Map<string, Promise<DecodedRaster | null>>();
 const displayRasterCache = new WeakMap<DecodedRaster, DecodedRaster>();
 
-interface ScalarGrid {
+export interface ScalarGrid {
   width: number;
   height: number;
   norms: Float32Array;
+  vertexAligned?: boolean;
 }
 
 const scalarGridCache = new Map<string, Promise<ScalarGrid | null>>();
 const MAX_SCALAR_GRID_CACHE = 16;
+let backendUnavailableUntil = 0;
+
+/** Decodes quantized uint8 scalar bytes (0..254 -> [0, 1], 255 -> -1 masked) into Float32Array. */
+export function decodeQuantizedUint8Grid(
+  bytes: Uint8Array,
+  width: number,
+  height: number
+): Float32Array {
+  const total = Math.max(0, width * height);
+  const norms = new Float32Array(total);
+  const limit = Math.min(total, bytes.length);
+  for (let i = 0; i < limit; i += 1) {
+    const b = bytes[i];
+    norms[i] = b === 255 ? -1 : b / 254;
+  }
+  for (let i = limit; i < total; i += 1) {
+    norms[i] = -1;
+  }
+  return norms;
+}
+
+/** Builds the FastAPI /datasets/geos-cf-v2-aqc/raster URL for live binary uint8 scalar grids. */
+export function buildLiveRasterUrl(
+  layerKey: LayerKey,
+  timestamp: string,
+  stride = 2
+): string {
+  const query = new URLSearchParams({
+    variable: layerKey,
+    timestamp,
+    stride: String(stride),
+  });
+  return resolveBackendRequestUrl(`/api/v1/datasets/geos-cf-v2-aqc/raster?${query.toString()}`);
+}
+
+/** Samples a decoded equirectangular ScalarGrid smoothly in physical display units. */
+export function sampleScalarGridAt(
+  grid: ScalarGrid,
+  layer: LayerDefinition,
+  lat: number,
+  lon: number
+): { value: number; norm: number } | null {
+  const norm = sampleScalarSmooth(grid, lat, lon);
+  if (norm < 0) return null;
+  return {
+    value: layer.vmin + norm * (layer.vmax - layer.vmin),
+    norm,
+  };
+}
 
 const HASH_SLOTS = 4096;
 const decodeMemoByCmap: Partial<Record<ColormapName, { keys: Int32Array; vals: Float32Array }>> = {};
@@ -390,8 +440,12 @@ function getScalarGrid(
 }
 
 function sampleScalarSmooth(grid: ScalarGrid, lat: number, lon: number): number {
-  const x = ((((lon + 180) % 360) + 360) % 360) / 360 * grid.width - 0.5;
-  const y = Math.max(0, Math.min(grid.height - 1, ((90 - lat) / 180) * grid.height - 0.5));
+  const lonNorm = ((((lon + 180) % 360) + 360) % 360) / 360;
+  const latNorm = Math.max(0, Math.min(1, (90 - lat) / 180));
+  const x = grid.vertexAligned ? lonNorm * grid.width : lonNorm * grid.width - 0.5;
+  const y = grid.vertexAligned
+    ? Math.max(0, Math.min(grid.height - 1, latNorm * Math.max(1, grid.height - 1)))
+    : Math.max(0, Math.min(grid.height - 1, latNorm * grid.height - 0.5));
   const x0 = Math.floor(x);
   const y0 = Math.floor(y);
   const fx = x - x0;
@@ -580,6 +634,95 @@ export function getEditorialAccentRgb(t: number): [number, number, number] {
   return [r, g, b];
 }
 
+/**
+ * Fetches and decodes a live quantized uint8 grid from /api/v1/datasets/geos-cf-v2-aqc/raster,
+ * caching the result in scalarGridCache and returning null cleanly if offline or missing.
+ */
+async function fetchLiveScalarGrid(
+  layerKey: LayerKey,
+  timestamp: string,
+  forDisplay: boolean,
+  signal?: AbortSignal
+): Promise<ScalarGrid | null> {
+  if (Date.now() < backendUnavailableUntil || signal?.aborted) {
+    return null;
+  }
+  const cacheKey = `live::${layerKey}::${timestamp}::${forDisplay ? 1 : 0}`;
+  const existing = scalarGridCache.get(cacheKey);
+  if (existing) {
+    scalarGridCache.delete(cacheKey);
+    scalarGridCache.set(cacheKey, existing);
+    return existing;
+  }
+
+  if (scalarGridCache.size >= MAX_SCALAR_GRID_CACHE) {
+    const oldest = scalarGridCache.keys().next().value;
+    if (oldest !== undefined) scalarGridCache.delete(oldest);
+  }
+
+  const promise = (async (): Promise<ScalarGrid | null> => {
+    const linkedAbort = createLinkedAbortController(4000, signal);
+    try {
+      const response = await fetch(buildLiveRasterUrl(layerKey, timestamp, 2), {
+        headers: { Accept: "application/octet-stream" },
+        signal: linkedAbort.signal,
+      });
+      if (!response.ok) {
+        if (response.status >= 500) {
+          backendUnavailableUntil = Date.now() + 30000;
+        }
+        return null;
+      }
+      const width = Number(response.headers.get("x-grid-width") ?? "0");
+      const height = Number(response.headers.get("x-grid-height") ?? "0");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (width <= 0 || height <= 0 || bytes.length !== width * height) {
+        return null;
+      }
+      backendUnavailableUntil = 0;
+      const rawNorms = decodeQuantizedUint8Grid(bytes, width, height);
+      const norms = forDisplay ? smoothDisplayNorms(rawNorms, width, height) : rawNorms;
+      return { width, height, norms, vertexAligned: true };
+    } catch {
+      if (!signal?.aborted) {
+        backendUnavailableUntil = Date.now() + 30000;
+      }
+      return null;
+    } finally {
+      linkedAbort.cleanup();
+    }
+  })().catch(() => {
+    scalarGridCache.delete(cacheKey);
+    return null;
+  });
+
+  scalarGridCache.set(cacheKey, promise);
+  return promise;
+}
+
+/**
+ * Loads the unsmoothed ScalarGrid for 2D spatial scanline sonification, preferring live backend
+ * /datasets/{id}/raster for the active timestamp and falling back cleanly to offline PNGs.
+ */
+export async function loadLayerScalarGrid(
+  layerKey: LayerKey,
+  timeIndex: number,
+  timestamp?: string
+): Promise<ScalarGrid | null> {
+  const layer = getLayerDefinition(layerKey);
+  if (!layer.available || layerKey === "AOD") return null;
+
+  if (timestamp && Date.now() >= backendUnavailableUntil) {
+    const live = await fetchLiveScalarGrid(layerKey, timestamp, false);
+    if (live) return live;
+  }
+
+  const safeIndex = Math.max(0, Math.min(timeSlots.length - 1, timeIndex));
+  const frame = frameFor(layerKey, safeIndex);
+  if (!frame) return null;
+  return getScalarGrid(frame.imageUrl, layer.cmap, false);
+}
+
 /** Loads and caches the decoded NASA GEOS-CF v2 raster image for a given variable and UTC slot. */
 export async function loadLayerRaster(
   layerKey: LayerKey,
@@ -683,7 +826,7 @@ function getTileWorkerPool(): WorkerSlot[] | null {
   if (tileWorkerSlots) return tileWorkerSlots;
 
   const slots: WorkerSlot[] = [];
-  const RASTER_WORKER_VERSION = "20261115-smooth-v2";
+  const RASTER_WORKER_VERSION = "20261204-live-raster-v4";
   try {
     for (let i = 0; i < TILE_WORKER_COUNT; i += 1) {
       const worker = new Worker(`/workers/raster-tile-worker.js?v=${RASTER_WORKER_VERSION}`);
@@ -762,7 +905,7 @@ function pickWorkerSlot(slots: WorkerSlot[], kind: "base" | "overlay"): WorkerSl
 
 function dispatchWorkerTile(
   kind: "base" | "overlay",
-  payload: { z: number; x: number; y: number; cmap?: ColormapName; imageUrl?: string }
+  payload: { z: number; x: number; y: number; cmap?: ColormapName; imageUrl?: string; rasterUrl?: string }
 ): Promise<TileCacheEntry> | null {
   const slots = getTileWorkerPool();
   if (!slots) return null;
@@ -843,12 +986,20 @@ export async function preloadBaseSatelliteAssets(): Promise<void> {
 }
 
 /** Pre-decodes a target GEOS-CF timestamp frame inside the worker pool ahead of playback scrub. */
-export function prefetchOverlayFrame(layerKey: LayerKey, timeIndex: number): void {
+export function prefetchOverlayFrame(
+  layerKey: LayerKey,
+  timeIndex: number,
+  timestamp?: string
+): void {
   const layer = getLayerDefinition(layerKey);
   if (!layer.available || layerKey === "AOD") return;
   const safeIndex = Math.max(0, Math.min(timeSlots.length - 1, timeIndex));
   const frame = frameFor(layerKey, safeIndex);
   if (!frame) return;
+  const rasterUrl =
+    timestamp && Date.now() >= backendUnavailableUntil
+      ? buildLiveRasterUrl(layerKey, timestamp, 2)
+      : undefined;
 
   const slots = getTileWorkerPool();
   if (slots && slots.length > 0) {
@@ -857,6 +1008,7 @@ export function prefetchOverlayFrame(layerKey: LayerKey, timeIndex: number): voi
       targetSlot.worker.postMessage({
         type: "preloadOverlay",
         imageUrl: frame.imageUrl,
+        ...(rasterUrl ? { rasterUrl } : {}),
         cmap: layer.cmap,
       });
     } catch {
@@ -865,7 +1017,11 @@ export function prefetchOverlayFrame(layerKey: LayerKey, timeIndex: number): voi
     return;
   }
 
-  void getScalarGrid(frame.imageUrl, layer.cmap, true);
+  if (timestamp && Date.now() >= backendUnavailableUntil) {
+    void fetchLiveScalarGrid(layerKey, timestamp, true);
+  } else {
+    void getScalarGrid(frame.imageUrl, layer.cmap, true);
+  }
 }
 
 async function renderTileOnMainThread(
@@ -950,14 +1106,19 @@ async function renderTileOnMainThread(
   if (kind === "overlay") {
     const layerKey = (parts[1] ?? "PM25_RH35") as LayerKey;
     const timeIndex = Number(parts[2] ?? 0);
-    const z = Number(parts[3] ?? 0);
-    const x = Number(parts[4] ?? 0);
-    const y = Number(parts[5] ?? 0);
+    const hasEncodedTs = parts.length >= 7;
+    const rawTs = hasEncodedTs ? parts[3] : undefined;
+    const timestamp = rawTs && rawTs !== "static" ? decodeURIComponent(rawTs) : undefined;
+    const z = Number(parts[hasEncodedTs ? 4 : 3] ?? 0);
+    const x = Number(parts[hasEncodedTs ? 5 : 4] ?? 0);
+    const y = Number(parts[hasEncodedTs ? 6 : 5] ?? 0);
     const layer = getLayerDefinition(layerKey);
     const frame = frameFor(layerKey, timeIndex);
     if (!layer.available || !frame) return "EMPTY";
 
-    const grid = await getScalarGrid(frame.imageUrl, layer.cmap, true);
+    const grid =
+      (timestamp ? await fetchLiveScalarGrid(layerKey, timestamp, true) : null) ??
+      (await getScalarGrid(frame.imageUrl, layer.cmap, true));
     if (!grid) return "EMPTY";
 
     const scale = 2 ** z;
@@ -1083,18 +1244,26 @@ export function registerBreatheMapProtocol(ml: typeof maplibregl) {
           } else if (kind === "overlay") {
             const layerKey = (parts[1] ?? "PM25_RH35") as LayerKey;
             const timeIndex = Number(parts[2] ?? 0);
+            const hasEncodedTs = parts.length >= 7;
+            const rawTs = hasEncodedTs ? parts[3] : undefined;
+            const timestamp = rawTs && rawTs !== "static" ? decodeURIComponent(rawTs) : undefined;
             const layer = getLayerDefinition(layerKey);
             const frame = frameFor(layerKey, timeIndex);
             if (!layer.available || !frame) {
               setCachedTile(cleanUrl, "EMPTY");
               return "EMPTY";
             }
+            const rasterUrl =
+              timestamp && Date.now() >= backendUnavailableUntil
+                ? buildLiveRasterUrl(layerKey, timestamp, 2)
+                : undefined;
             workerPromise = dispatchWorkerTile("overlay", {
-              z: Number(parts[3] ?? 0),
-              x: Number(parts[4] ?? 0),
-              y: Number(parts[5] ?? 0),
+              z: Number(parts[hasEncodedTs ? 4 : 3] ?? 0),
+              x: Number(parts[hasEncodedTs ? 5 : 4] ?? 0),
+              y: Number(parts[hasEncodedTs ? 6 : 5] ?? 0),
               cmap: layer.cmap,
               imageUrl: frame.imageUrl,
+              ...(rasterUrl ? { rasterUrl } : {}),
             });
           } else {
             return "EMPTY";
@@ -1416,11 +1585,14 @@ export function getBackendBaseUrl(): string {
   return raw.replace(/\/+$/, "").replace(/\/api\/v1\/?$/i, "").replace(/\/+$/, "");
 }
 
-let backendUnavailableUntil = 0;
-
 export function resetBackendCircuitBreaker(): void {
   backendUnavailableUntil = 0;
   pointSeriesCache.clear();
+  for (const key of Array.from(scalarGridCache.keys())) {
+    if (key.startsWith("live::")) {
+      scalarGridCache.delete(key);
+    }
+  }
 }
 
 export function getBackendCircuitBreakerUntil(): number {
@@ -1483,6 +1655,29 @@ function createLinkedAbortController(
   };
 }
 
+function sanitizeApiBounds(
+  effectiveBounds: GeoBounds
+): { latMin: number; latMax: number; lonMin: number; lonMax: number } | null {
+  const rawLatMin = Math.min(effectiveBounds.south, effectiveBounds.north);
+  const rawLatMax = Math.max(effectiveBounds.south, effectiveBounds.north);
+  const rawLonMin = Math.min(effectiveBounds.west, effectiveBounds.east);
+  const rawLonMax = Math.max(effectiveBounds.west, effectiveBounds.east);
+  if (
+    !Number.isFinite(rawLatMin) ||
+    !Number.isFinite(rawLatMax) ||
+    !Number.isFinite(rawLonMin) ||
+    !Number.isFinite(rawLonMax)
+  ) {
+    return null;
+  }
+  return {
+    latMin: Number(Math.max(-90, Math.min(90, rawLatMin)).toFixed(4)),
+    latMax: Number(Math.max(-90, Math.min(90, rawLatMax)).toFixed(4)),
+    lonMin: Number(Math.max(-360, Math.min(360, rawLonMin)).toFixed(4)),
+    lonMax: Number(Math.max(-360, Math.min(360, rawLonMax)).toFixed(4)),
+  };
+}
+
 /**
  * Computes the 8-timestamp diurnal mean time series for any drawn polygon and active variable.
  * Queries backend /api/v1/jukebox/region with includeSeries: true when online, falling back
@@ -1529,10 +1724,10 @@ export async function samplePolygonSeries(
             ? computePrimaryFocusBounds(boundaryGeometry).bounds
             : computeBounds(polygon));
 
-      const latMin = Number(Math.min(effectiveBounds.south, effectiveBounds.north).toFixed(4));
-      const latMax = Number(Math.max(effectiveBounds.south, effectiveBounds.north).toFixed(4));
-      const lonMin = Number(Math.min(effectiveBounds.west, effectiveBounds.east).toFixed(4));
-      const lonMax = Number(Math.max(effectiveBounds.west, effectiveBounds.east).toFixed(4));
+      const apiBounds = sanitizeApiBounds(effectiveBounds);
+      if (!apiBounds) {
+        return runOfflineFallback();
+      }
 
       const linkedAbort = createLinkedAbortController(5000, signal);
       cleanupAbort = linkedAbort.cleanup;
@@ -1547,12 +1742,7 @@ export async function samplePolygonSeries(
           variable: layerKey,
           includeSeries: true,
           seriesStepHours: 3,
-          bounds: {
-            latMin,
-            latMax,
-            lonMin,
-            lonMax,
-          },
+          bounds: apiBounds,
           ...(serializedRings && serializedRings.length > 0 ? { polygons: serializedRings } : {}),
           normalizationMethod: "log_scale",
         }),
@@ -1575,7 +1765,7 @@ export async function samplePolygonSeries(
         ) {
           return payload.series;
         }
-      } else {
+      } else if (response.status >= 500) {
         backendUnavailableUntil = Date.now() + 30000;
       }
     } catch {
@@ -1596,6 +1786,7 @@ export async function samplePolygonSeries(
 
 export interface PointSeriesResult {
   values: number[];
+  timestamps?: string[];
   sourceKind: "backend-temporal" | "geos-cf-raster";
 }
 
@@ -1609,21 +1800,23 @@ export async function samplePointSeriesDetailed(
   layerKey: LayerKey,
   lat: number,
   lon: number,
-  fallbackValue?: number
+  fallbackValue?: number,
+  window?: { start: string; end: string }
 ): Promise<PointSeriesResult> {
   const layer = getLayerDefinition(layerKey);
   if (!layer.available || layerKey === "AOD") {
     return { values: [], sourceKind: "geos-cf-raster" };
   }
-  const cacheKey = `${layerKey}:${lat.toFixed(2)}:${lon.toFixed(2)}`;
+  const windowKey = window ? `${window.start}|${window.end}` : "default";
+  const cacheKey = `${layerKey}:${lat.toFixed(2)}:${lon.toFixed(2)}:${windowKey}`;
   const cached = pointSeriesCache.get(cacheKey);
   if (cached) return cached;
 
   const fallback = fallbackValue ?? layer.vmin;
 
   if (Date.now() >= backendUnavailableUntil) {
-    const start = timeSlots[0] ?? "2026-11-12T00:30:00Z";
-    const end = timeSlots[timeSlots.length - 1] ?? "2026-11-12T21:30:00Z";
+    const start = window?.start ?? timeSlots[0] ?? "2026-11-12T00:30:00Z";
+    const end = window?.end ?? timeSlots[timeSlots.length - 1] ?? "2026-11-12T21:30:00Z";
     const remote = await fetchBackendTemporalSeries({
       lat,
       lon,
@@ -1635,13 +1828,18 @@ export async function samplePointSeriesDetailed(
       offlineOnly: true,
     });
     if (remote && remote.points.length > 0) {
-      const apiValues = remote.points
-        .map((pt) => pt.displayValue ?? pt.value)
-        .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
-        .map((v) => Number(v.toFixed(1)));
+      const validPoints = remote.points.filter(
+        (pt): pt is typeof pt & { displayValue: number | null; value: number | null } => {
+          const val = pt.displayValue ?? pt.value;
+          return typeof val === "number" && Number.isFinite(val);
+        }
+      );
+      const apiValues = validPoints.map((pt) => Number((pt.displayValue ?? pt.value ?? 0).toFixed(1)));
+      const apiTimestamps = validPoints.map((pt) => pt.timestamp);
       if (apiValues.length >= 2) {
         const result: PointSeriesResult = {
           values: apiValues,
+          timestamps: apiTimestamps,
           sourceKind: "backend-temporal",
         };
         if (pointSeriesCache.size >= 24) {
@@ -1680,7 +1878,11 @@ export async function samplePointSeriesDetailed(
   }
 
   if (validCount === 0) return { values: [], sourceKind: "geos-cf-raster" };
-  const result: PointSeriesResult = { values, sourceKind: "geos-cf-raster" };
+  const result: PointSeriesResult = {
+    values,
+    timestamps: [...timeSlots],
+    sourceKind: "geos-cf-raster",
+  };
   if (pointSeriesCache.size >= 24) {
     const oldest = pointSeriesCache.keys().next().value;
     if (oldest !== undefined) pointSeriesCache.delete(oldest);
@@ -1697,9 +1899,10 @@ export async function samplePointSeries(
   layerKey: LayerKey,
   lat: number,
   lon: number,
-  fallbackValue?: number
+  fallbackValue?: number,
+  window?: { start: string; end: string }
 ): Promise<number[]> {
-  const result = await samplePointSeriesDetailed(layerKey, lat, lon, fallbackValue);
+  const result = await samplePointSeriesDetailed(layerKey, lat, lon, fallbackValue, window);
   return result.values;
 }
 
@@ -1742,10 +1945,10 @@ export async function fetchBackendRegionStats(
           ? computePrimaryFocusBounds(boundaryGeometry).bounds
           : computeBounds(polygon));
 
-    const latMin = Number(Math.min(effectiveBounds.south, effectiveBounds.north).toFixed(4));
-    const latMax = Number(Math.max(effectiveBounds.south, effectiveBounds.north).toFixed(4));
-    const lonMin = Number(Math.min(effectiveBounds.west, effectiveBounds.east).toFixed(4));
-    const lonMax = Number(Math.max(effectiveBounds.west, effectiveBounds.east).toFixed(4));
+    const apiBounds = sanitizeApiBounds(effectiveBounds);
+    if (!apiBounds) {
+      return samplePolygonStats(layerKey, timeIndex, polygon, boundaryGeometry);
+    }
 
     const linkedAbort = createLinkedAbortController(3500, signal);
     cleanupAbort = linkedAbort.cleanup;
@@ -1758,12 +1961,7 @@ export async function fetchBackendRegionStats(
         datasetId: "geos-cf-v2-aqc",
         timestamp,
         variable: layerKey,
-        bounds: {
-          latMin,
-          latMax,
-          lonMin,
-          lonMax,
-        },
+        bounds: apiBounds,
         ...(serializedRings && serializedRings.length > 0 ? { polygons: serializedRings } : {}),
         normalizationMethod: "log_scale",
       }),
@@ -1774,7 +1972,9 @@ export async function fetchBackendRegionStats(
     }
 
     if (!response.ok) {
-      backendUnavailableUntil = Date.now() + 30000;
+      if (response.status >= 500) {
+        backendUnavailableUntil = Date.now() + 30000;
+      }
       return samplePolygonStats(layerKey, timeIndex, polygon, boundaryGeometry);
     }
 
