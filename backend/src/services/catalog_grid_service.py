@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
@@ -16,7 +17,7 @@ from ..core.config import settings
 from .azure_files_catalog_client import azure_files_catalog_client
 from .scientific_catalog_service import ScientificCatalog
 
-__all__ = ["CatalogGridService", "catalog_grid_service"]
+__all__ = ["CatalogGridService", "RASTER_SUPPORTED_VARIABLES", "catalog_grid_service"]
 
 # Maps API uppercase variable names to (catalog pollutant key, inverse scale to native NetCDF unit, native NetCDF unit).
 # NOTE: native-co.f32 stores ppmv (1e6), whereas native-no2/o3/so2.f32 store ppbv (1e9).
@@ -28,6 +29,19 @@ _VAR_TO_POLLUTANT: Dict[str, Tuple[str, float, str]] = {
     "O3": ("o3", 1e-9, "mol mol-1"),
     "SO2": ("so2", 1e-9, "mol mol-1"),
 }
+
+# Maps overlay raster variable names to (catalog pollutant key, scale from catalog unit -> frontend display unit, vmin, vmax).
+# NOTE: CO is stored as ppmv in native-co.f32 and scaled by 1000.0 to match breatheData.ts [50, 600] ppbv.
+_RASTER_DISPLAY_SCALES: Dict[str, Tuple[str, float, float, float]] = {
+    "PM25_RH35": ("pm25_rh35", 1.0, 0.0, 150.0),
+    "NO2": ("no2", 1.0, 0.0, 45.0),
+    "SO2": ("so2", 1.0, 0.0, 25.0),
+    "CO": ("co", 1000.0, 50.0, 600.0),
+    "O3": ("o3", 1.0, 10.0, 50.0),
+}
+
+RASTER_SUPPORTED_VARIABLES: Tuple[str, ...] = tuple(_RASTER_DISPLAY_SCALES.keys())
+_MAX_RASTER_CACHE = 16
 
 
 def _normalize_utc_iso(raw: str | datetime | None) -> Optional[str]:
@@ -62,17 +76,19 @@ class CatalogGridService:
         self._lock = threading.RLock()
         self._cached_key: Optional[Tuple[str, int, int]] = None
         self._cached_catalog: Optional[GeosCfCatalog] = None
+        self._raster_cache: OrderedDict[Tuple[str, str, int], Dict[str, Any]] = OrderedDict()
 
     @staticmethod
     def _catalog_root() -> Path:
         return Path(settings.GEOS_CF_CATALOG_ROOT).resolve()
 
     def invalidate(self) -> None:
-        """Clears cached index.json snapshots so the next read re-validates from disk or Azure Files."""
+        """Clears cached index.json snapshots and quantized rasters so next read re-validates."""
         azure_files_catalog_client.invalidate()
         with self._lock:
             self._cached_key = None
             self._cached_catalog = None
+            self._raster_cache.clear()
 
     def read_catalog_safe(self) -> Optional[GeosCfCatalog]:
         """Reads and validates index.json from GEOS_CF_CATALOG_ROOT or Azure Files, returning None if absent/invalid."""
@@ -213,6 +229,73 @@ class CatalogGridService:
             },
         )
         return ds, entry
+
+    def export_quantized_raster(
+        self,
+        timestamp_utc: str | datetime,
+        variable: str,
+        stride: int = 2,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Exports a compact uint8 north-first equirectangular scalar grid for MapLibre/2D Scan:
+        0..254 maps linearly to [vmin, vmax] in display units, and 255 encodes NaN/masked.
+        """
+        var_upper = str(variable or "").strip().upper()
+        spec = _RASTER_DISPLAY_SCALES.get(var_upper)
+        if spec is None:
+            raise ValueError(
+                f"Unsupported raster variable '{variable}'. Supported: {list(RASTER_SUPPORTED_VARIABLES)}."
+            )
+        if not (1 <= int(stride) <= 4):
+            raise ValueError(f"Stride must be between 1 and 4, got {stride}.")
+        stride_int = int(stride)
+
+        entry = self.find_ready_entry(timestamp_utc)
+        if entry is None:
+            return None
+
+        cache_key = (entry.id, var_upper, stride_int)
+        with self._lock:
+            cached = self._raster_cache.get(cache_key)
+            if cached is not None:
+                self._raster_cache.move_to_end(cache_key)
+                return cached
+
+        pollutant_key, unit_scale, vmin, vmax = spec
+        sc = ScientificCatalog(self._catalog_root())
+        try:
+            _, values_north_first = sc.field(entry, pollutant_key)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+        sub = values_north_first[::stride_int, ::stride_int]
+        display = sub.astype(np.float32) * np.float32(unit_scale)
+        quantized = np.full(sub.shape, 255, dtype=np.uint8)
+        finite = np.isfinite(display)
+        if finite.any():
+            span = max(1e-9, vmax - vmin)
+            norm = np.clip((display[finite] - vmin) / span, 0.0, 1.0)
+            quantized[finite] = np.rint(norm * 254.0).astype(np.uint8)
+
+        ts_iso = _normalize_utc_iso(entry.timestamp_utc) or str(entry.timestamp_utc)
+        result = {
+            "data": quantized.tobytes(),
+            "width": int(sub.shape[1]),
+            "height": int(sub.shape[0]),
+            "timestamp": ts_iso,
+            "sha256": entry.id,
+            "variable": var_upper,
+            "stride": stride_int,
+            "etag": f'"{entry.id[:16]}-{pollutant_key}-s{stride_int}"',
+        }
+        with self._lock:
+            self._raster_cache[cache_key] = result
+            self._raster_cache.move_to_end(cache_key)
+            while len(self._raster_cache) > _MAX_RASTER_CACHE:
+                self._raster_cache.popitem(last=False)
+        return result
 
 
 catalog_grid_service = CatalogGridService()

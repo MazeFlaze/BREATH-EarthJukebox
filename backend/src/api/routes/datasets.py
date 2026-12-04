@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Body, HTTPException, Path
+from fastapi import APIRouter, Body, Header, HTTPException, Path, Query, Response
 
 from ...api.schemas.dataset_metadata_schema import (
     DatasetSummary,
@@ -9,6 +9,11 @@ from ...api.schemas.dataset_metadata_schema import (
     DatasetSyncStatus,
 )
 from ...providers.geos_cf import GEOSCFProvider
+from ...services.catalog_grid_service import (
+    RASTER_SUPPORTED_VARIABLES,
+    _normalize_utc_iso,
+    catalog_grid_service,
+)
 from ...services.data_service import backend_data_service
 from ...services.nasa_sync_service import nasa_auto_sync_service
 
@@ -164,3 +169,62 @@ def get_dataset_sync_status(
 ):
     """Returns current live sync state, progress counters, and available timestamps."""
     return nasa_auto_sync_service.get_status(dataset_id=dataset_id)
+
+
+@router.get("/{dataset_id}/raster", summary="Get Quantized Binary Raster Grid")
+def get_dataset_raster(
+    dataset_id: str = Path(..., description="Unique dataset identifier"),
+    variable: str = Query(..., description="Atmosphere variable (PM25_RH35, NO2, O3, CO, SO2)"),
+    timestamp: str = Query(..., description="ISO 8601 UTC midpoint timestamp (e.g. 2026-12-03T05:30:00Z)"),
+    stride: int = Query(default=2, ge=1, le=4, description="Grid subsampling stride (2 -> 720x361)"),
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
+):
+    """Serves a quantized uint8 EPSG:4326 north-first grid (0..254 normalized, 255=NaN) from the verified catalog."""
+    if dataset_id != geos_cf_provider.DATASET_ID:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found.")
+
+    var_upper = variable.strip().upper()
+    if var_upper not in RASTER_SUPPORTED_VARIABLES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported raster variable '{variable}'. Supported: {list(RASTER_SUPPORTED_VARIABLES)}. "
+                "Note: AOD is dimensionless and never substituted with PM2.5."
+            ),
+        )
+
+    normalized_ts = _normalize_utc_iso(timestamp)
+    if normalized_ts is None:
+        raise HTTPException(status_code=422, detail=f"Invalid ISO UTC timestamp '{timestamp}'.")
+
+    raster = catalog_grid_service.export_quantized_raster(normalized_ts, var_upper, stride=stride)
+    if raster is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No verified catalog raster found for {var_upper} at {normalized_ts}.",
+        )
+
+    headers = {
+        "ETag": str(raster["etag"]),
+        "Cache-Control": "public, max-age=3600",
+        "X-Grid-Width": str(raster["width"]),
+        "X-Grid-Height": str(raster["height"]),
+        "X-Source-Timestamp": str(raster["timestamp"]),
+        "X-Source-Sha256": str(raster["sha256"]),
+        "X-Variable": str(raster["variable"]),
+        "X-Stride": str(raster["stride"]),
+    }
+
+    if if_none_match:
+        cleaned_inm = if_none_match.strip()
+        if cleaned_inm.startswith("W/"):
+            cleaned_inm = cleaned_inm[2:].strip()
+        etag_val = str(raster["etag"])
+        if cleaned_inm == etag_val or cleaned_inm.strip('"') == etag_val.strip('"'):
+            return Response(status_code=304, headers=headers)
+
+    return Response(
+        content=raster["data"],
+        media_type="application/octet-stream",
+        headers=headers,
+    )

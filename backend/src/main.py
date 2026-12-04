@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from .api.routes.health import router as health_router
 from .api.routes.observations import router as observations_router
@@ -70,7 +71,18 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "ETag",
+        "Cache-Control",
+        "X-Grid-Width",
+        "X-Grid-Height",
+        "X-Source-Timestamp",
+        "X-Source-Sha256",
+        "X-Variable",
+        "X-Stride",
+    ],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Mount API Routers under /api/v1
 app.include_router(health_router, prefix="/api/v1")
