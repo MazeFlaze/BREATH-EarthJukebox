@@ -243,7 +243,19 @@ Returns variable schema, source physical unit (`unit`), and display representati
 ### C. Check Availability (`GET /api/v1/datasets/{dataset_id}/availability`)
 Returns list of available UTC timestamps (`availableTimes`) merged across the mounted verified catalog (`GEOS_CF_CATALOG_ROOT`), `NASA_ARCHIVE_ROOT`, and `DATA_STORAGE_ROOT`, plus `timeRange` and `totalGranules`.
 
-### D. Trigger NASA Live Auto-Sync (`POST /api/v1/datasets/{dataset_id}/sync`) & Sync Status (`GET /api/v1/datasets/{dataset_id}/sync/status`)
+### D. Quantized Binary Raster Grid (`GET /api/v1/datasets/{dataset_id}/raster`)
+Serves compact EPSG:4326 north-first quantized `uint8` scalar grids directly from the verified `native-*.f32` catalog (no `matplotlib` rendering):
+- **Query Parameters**:
+  - `variable`: `PM25_RH35` | `NO2` | `O3` | `CO` | `SO2` (`AOD` returns `422` and is never substituted with PM2.5).
+  - `timestamp`: ISO 8601 UTC midpoint (e.g. `2026-12-03T05:30:00Z`).
+  - `stride`: Integer `1..4` (default `2` -> `720x361` grid).
+- **Binary Payload (`application/octet-stream`, GZip-compressed when `>= 1 KB`)**:
+  - `0..254`: normalized display intensity `[0.0, 1.0]` linearly mapped to each variable's display `[vmin, vmax]` (`CO` converts catalog `ppmv × 1000 -> ppbv` before scaling to `[50, 600]`).
+  - `255`: masked / `NaN` cell sentinel.
+- **Response Headers**:
+  - `ETag` (supports `If-None-Match` -> `304 Not Modified`), `Cache-Control: public, max-age=3600`, `X-Grid-Width`, `X-Grid-Height`, `X-Source-Timestamp`, `X-Source-Sha256`, `X-Variable`, `X-Stride`.
+
+### E. Trigger NASA Live Auto-Sync (`POST /api/v1/datasets/{dataset_id}/sync`) & Sync Status (`GET /api/v1/datasets/{dataset_id}/sync/status`)
 - **`POST /api/v1/datasets/{dataset_id}/sync`**:
   - Request body (`DatasetSyncRequest`, optional): `{ "latestHours": 8, "stepHours": 3, "scientificOnly": true, "background": true }`.
   - **`catalog_readonly` mode (Production Azure Container Apps):** Safely invalidates in-memory caches and re-reads the ReadOnly mounted `GEOS_CF_CATALOG_ROOT/index.json` (which is kept fresh every 12h via GitHub Actions with a 24h fetch / 48h rolling Azure Files retention window and 15-day Neon DB preset retention) without downloading `.nc4` files onto ephemeral container disks.
@@ -267,7 +279,7 @@ Returns list of available UTC timestamps (`availableTimes`) merged across the mo
     }
     ```
 
-### E. List Presets (`GET /api/v1/locations`)
+### F. List Presets (`GET /api/v1/locations`)
 Returns the 10 preset world locations (Hanoi, Bangkok, Singapore, Tokyo, New York, London, Paris, Sydney, Cairo, São Paulo).
 
 ---
