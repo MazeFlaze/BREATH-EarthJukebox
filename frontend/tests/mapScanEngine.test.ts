@@ -186,3 +186,41 @@ test("buildScanFieldGrid in viewport scope uses full width and height edge-to-ed
   assert.equal(Math.round(grid.columns[0][grid.rows - 1].y), 0);
 });
 
+test("buildScanFieldGrid samples live scalarGrid directly without an offline PNG raster", () => {
+  const mockMap = {
+    unproject: ([x, y]: [number, number]) => ({
+      lng: (x / 1000) * 360 - 180,
+      lat: 80 - (y / 500) * 160,
+    }),
+  } as unknown as import("maplibre-gl").Map;
+
+  const width = 36;
+  const height = 18;
+  const norms = new Float32Array(width * height).fill(0.6);
+
+  const grid = buildScanFieldGrid({
+    map: mockMap,
+    width: 1000,
+    height: 500,
+    scalarGrid: { width, height, norms },
+    layer: {
+      id: "pm25",
+      name: "PM2.5",
+      short: "PM2.5",
+      unit: "µg/m³",
+      description: "Fine particulate matter",
+      vmin: 0,
+      vmax: 100,
+      cmap: "inferno",
+      available: true,
+      palette: [],
+    } as any,
+    scope: "viewport",
+  });
+
+  assert.equal(grid.scope, "viewport");
+  assert.equal(grid.columns.length, 96);
+  assert.ok(grid.inScopeHitCount > 0);
+  assert.ok(Math.abs((grid.summaries[10]?.meanValue ?? 0) - 60) < 0.1);
+});
+

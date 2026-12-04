@@ -224,6 +224,24 @@ describe("Frontend Region API Contract & Raster Decode Tests", () => {
       assert.ok(result.sourceKind === "geos-cf-raster" || result.sourceKind === "unavailable");
     });
 
+    it("does not trip circuit breaker on 4xx responses (404/422) while still falling back cleanly", async () => {
+      process.env.NEXT_PUBLIC_BACKEND_URL = "http://mock-backend:8000";
+
+      for (const status of [422, 404]) {
+        resetBackendCircuitBreaker();
+        globalThis.fetch = async () =>
+          new Response(JSON.stringify({ detail: `HTTP ${status}` }), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        const result = await fetchBackendRegionStats("NO2", 0, sampleBounds, samplePolygon);
+        assert.equal(getBackendCircuitBreakerUntil(), 0, `Status ${status} must not trip circuit breaker`);
+        assert.equal(result.variable, "NO2");
+        assert.ok(result.sourceKind === "geos-cf-raster" || result.sourceKind === "unavailable");
+      }
+    });
+
     it("gracefully falls back to offline raster sampling on network timeout or abort", async () => {
       process.env.NEXT_PUBLIC_BACKEND_URL = "http://mock-backend:8000";
 
@@ -544,6 +562,57 @@ describe("Frontend Region API Contract & Raster Decode Tests", () => {
       const geosPath = path.resolve(__dirname, "../src/lib/geosCfRaster.ts");
       const content = fs.readFileSync(geosPath, "utf-8");
       assert.ok(content.includes("/workers/raster-tile-worker.js?v="), "Worker must include version query parameter");
+    });
+
+    it("decodes quantized uint8 scalar buffers (0..254 normalized, 255 -> -1 masked) and builds /raster URLs", () => {
+      const { decodeQuantizedUint8Grid, buildLiveRasterUrl } = require("../src/lib/geosCfRaster");
+      const bytes = new Uint8Array([0, 127, 254, 255]);
+      const norms: Float32Array = decodeQuantizedUint8Grid(bytes, 2, 2);
+
+      assert.equal(norms.length, 4);
+      assert.equal(norms[0], 0);
+      assert.ok(Math.abs(norms[1]! - 0.5) < 1e-6);
+      assert.equal(norms[2], 1);
+      assert.equal(norms[3], -1);
+
+      const url = buildLiveRasterUrl("CO", "2026-12-03T05:30:00Z", 2);
+      assert.ok(url.includes("/api/v1/datasets/geos-cf-v2-aqc/raster?"));
+      assert.ok(url.includes("variable=CO"));
+      assert.ok(url.includes("timestamp=2026-12-03T05%3A30%3A00Z"));
+      assert.ok(url.includes("stride=2"));
+    });
+
+    it("samples vertexAligned live ScalarGrid at exact GEOS-CF grid coordinates without half-cell shift", () => {
+      const { sampleScalarGridAt } = require("../src/lib/geosCfRaster");
+      const { getLayerDefinition } = require("../src/lib/breatheData");
+      const layer = getLayerDefinition("PM25_RH35");
+
+      // 4x3 vertex-registered grid: lons=[-180, -90, 0, 90], lats=[90, 0, -90]
+      const grid = {
+        width: 4,
+        height: 3,
+        vertexAligned: true,
+        norms: new Float32Array([
+          0.2, 0.1, 0.1, 0.1,
+          0.1, 0.1, 0.6, 0.1,
+          0.1, 0.1, 0.1, 0.9,
+        ]),
+      };
+
+      const northWest = sampleScalarGridAt(grid, layer, 90, -180);
+      assert.ok(northWest !== null);
+      assert.ok(Math.abs(northWest.norm - 0.2) < 1e-6);
+      assert.ok(Math.abs(northWest.value - 30) < 1e-4);
+
+      const equatorPrime = sampleScalarGridAt(grid, layer, 0, 0);
+      assert.ok(equatorPrime !== null);
+      assert.ok(Math.abs(equatorPrime.norm - 0.6) < 1e-6);
+      assert.ok(Math.abs(equatorPrime.value - 90) < 1e-4);
+
+      const southEast = sampleScalarGridAt(grid, layer, -90, 90);
+      assert.ok(southEast !== null);
+      assert.ok(Math.abs(southEast.norm - 0.9) < 1e-6);
+      assert.ok(Math.abs(southEast.value - 135) < 1e-4);
     });
   });
 });

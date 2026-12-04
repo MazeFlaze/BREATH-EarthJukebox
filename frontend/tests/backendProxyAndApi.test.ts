@@ -221,6 +221,65 @@ describe("Frontend Runtime Proxy & Fullstack API Wiring Tests", () => {
       assert.deepEqual(cached, [18.2, 22.5, 27.2]);
     });
 
+    it("supports custom live UTC windows and returns timestamps in samplePointSeriesDetailed", async () => {
+      delete process.env.NEXT_PUBLIC_BACKEND_URL;
+      delete process.env.NEXT_PUBLIC_API_URL;
+      (globalThis as { window?: unknown }).window = {};
+
+      let capturedUrl = "";
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        capturedUrl = String(input);
+        return new Response(
+          JSON.stringify({
+            mode: "temporal",
+            datasetId: "geos-cf-v2-aqc",
+            variable: "PM25_RH35",
+            unit: "ug m-3",
+            displayUnit: "µg/m³",
+            dataType: "model_analysis",
+            isMock: false,
+            points: [
+              { order: 0, timestamp: "2026-12-03T00:30:00Z", displayValue: 31.4, value: 31.4, quality: "valid" },
+              { order: 1, timestamp: "2026-12-03T03:30:00Z", displayValue: 44.8, value: 44.8, quality: "valid" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const detailed = await samplePointSeriesDetailed(
+        "PM25_RH35",
+        21.03,
+        105.85,
+        10,
+        { start: "2026-12-02T06:30:00Z", end: "2026-12-03T05:30:00Z" }
+      );
+      assert.ok(capturedUrl.includes("start=2026-12-02T06%3A30%3A00Z"));
+      assert.ok(capturedUrl.includes("end=2026-12-03T05%3A30%3A00Z"));
+      assert.equal(detailed.sourceKind, "backend-temporal");
+      assert.deepEqual(detailed.values, [31.4, 44.8]);
+      assert.deepEqual(detailed.timestamps, ["2026-12-03T00:30:00Z", "2026-12-03T03:30:00Z"]);
+    });
+
+    it("preserves binary raster headers in the Next.js API runtime proxy route", () => {
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const routeSrc = fs.readFileSync(
+        path.resolve(__dirname, "../src/app/api/v1/[...path]/route.ts"),
+        "utf-8"
+      );
+      for (const h of [
+        "etag",
+        "cache-control",
+        "x-grid-width",
+        "x-grid-height",
+        "x-source-timestamp",
+        "x-source-sha256",
+      ]) {
+        assert.ok(routeSrc.includes(`"${h}"`), `Proxy route must forward '${h}'`);
+      }
+    });
+
     it("wires DataService.getDataset through /api/v1 proxy even when NEXT_PUBLIC_BACKEND_URL is unset", async () => {
       delete process.env.NEXT_PUBLIC_BACKEND_URL;
       delete process.env.NEXT_PUBLIC_API_URL;
