@@ -60,6 +60,7 @@ type GeoMapProps = {
   layerVisible?: boolean;
   layerOpacity?: number;
   timeIndex: number;
+  timestamp?: string;
   center?: GeoPoint;
   zoom?: number;
   polygon?: GeoPoint[];
@@ -256,6 +257,11 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
 
+function overlayTileUrl(layer: LayerKey, timeIndex: number, timestamp?: string): string {
+  const tsToken = timestamp ? encodeURIComponent(timestamp) : "static";
+  return `breathe-earth://overlay/${layer}/${timeIndex}/${tsToken}/{z}/{x}/{y}`;
+}
+
 export const GeoMap = memo(function GeoMap({
   mode = "globe",
   basemapMode = "territories",
@@ -263,6 +269,7 @@ export const GeoMap = memo(function GeoMap({
   layerVisible = true,
   layerOpacity = 0.76,
   timeIndex,
+  timestamp,
   center,
   zoom = 2.2,
   polygon = [],
@@ -298,7 +305,7 @@ export const GeoMap = memo(function GeoMap({
   const [containerSize, setContainerSize] = useState({ width: 800, height: 520 });
   const [hoveredCountryName, setHoveredCountryName] = useState<string | null>(null);
   const [scanActive, setScanActive] = useState(false);
-  const prevOverlaySourceRef = useRef<string>(`${layer}/${timeIndex}`);
+  const prevOverlaySourceRef = useRef<string>(`${layer}/${timeIndex}/${timestamp ?? "static"}`);
 
   const isScanLocked = mode === "flat" && !compact && scanActive;
   const isScanLockedRef = useRef(isScanLocked);
@@ -539,7 +546,7 @@ export const GeoMap = memo(function GeoMap({
             },
             "geos-overlay": {
               type: "raster",
-              tiles: [`breathe-earth://overlay/${layer}/${timeIndex}/{z}/{x}/{y}`],
+              tiles: [overlayTileUrl(layer, timeIndex, timestamp)],
               tileSize: 256,
               maxzoom: 8,
             },
@@ -1508,12 +1515,12 @@ export const GeoMap = memo(function GeoMap({
     });
   }, [center, zoom, mode, compact]);
 
-  // Synchronize GEOS-CF raster tile URLs ONLY when variable or time slot actually changes
+  // Synchronize GEOS-CF raster tile URLs ONLY when variable, time slot, or live timestamp actually changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
-    const nextKey = `${layer}/${timeIndex}`;
+    const nextKey = `${layer}/${timeIndex}/${timestamp ?? "static"}`;
     if (prevOverlaySourceRef.current === nextKey) return;
     prevOverlaySourceRef.current = nextKey;
 
@@ -1521,12 +1528,12 @@ export const GeoMap = memo(function GeoMap({
       const layerDef = getLayerDefinition(layer);
       const source = map.getSource("geos-overlay") as maplibregl.RasterTileSource | undefined;
       if (source && typeof source.setTiles === "function" && layerDef.available) {
-        source.setTiles([`breathe-earth://overlay/${layer}/${timeIndex}/{z}/{x}/{y}`]);
+        source.setTiles([overlayTileUrl(layer, timeIndex, timestamp)]);
       }
     };
 
     return runWhenStyleReady(map, syncOverlaySource);
-  }, [layer, timeIndex, runWhenStyleReady]);
+  }, [layer, timeIndex, timestamp, runWhenStyleReady]);
 
   // Synchronize GEOS-CF raster overlay visibility + opacity cleanly without reloading tiles
   useEffect(() => {
@@ -1984,6 +1991,7 @@ export const GeoMap = memo(function GeoMap({
           viewTick={viewTick}
           layer={layer}
           timeIndex={timeIndex}
+          timestamp={timestamp}
           polygon={polygon}
           boundaryGeometry={boundaryGeometry}
           mapping={mapping}

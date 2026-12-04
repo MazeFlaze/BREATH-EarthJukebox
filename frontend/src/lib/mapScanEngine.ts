@@ -1,5 +1,11 @@
 import type * as maplibregl from "maplibre-gl";
-import { decodeRasterSample, getEditorialAccentRgb, type DecodedRaster } from "./geosCfRaster";
+import {
+  decodeRasterSample,
+  getEditorialAccentRgb,
+  sampleScalarGridAt,
+  type DecodedRaster,
+  type ScalarGrid,
+} from "./geosCfRaster";
 import { computeBounds, normalizeLon, pointInGeometry } from "./geoUtils";
 import type {
   GeoBounds,
@@ -246,13 +252,14 @@ export function buildScanFieldGrid(params: {
   map: maplibregl.Map;
   width: number;
   height: number;
-  raster: DecodedRaster;
+  raster?: DecodedRaster | null;
+  scalarGrid?: ScalarGrid | null;
   layer: LayerDefinition;
   scope: ScanScope;
   boundaryGeometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon | null;
   polygon?: GeoPoint[];
 }): ScanFieldGrid {
-  const { map, width, height, raster, layer, scope, boundaryGeometry, polygon } = params;
+  const { map, width, height, raster, scalarGrid, layer, scope, boundaryGeometry, polygon } = params;
   const cols = SCAN_COLS;
   const rows = SCAN_ROWS;
 
@@ -328,7 +335,13 @@ export function buildScanFieldGrid(params: {
         validProj = false;
       }
 
-      const decoded = validProj ? decodeRasterSample(raster, layer, lat, lon) : null;
+      const decoded = validProj
+        ? scalarGrid
+          ? sampleScalarGridAt(scalarGrid, layer, lat, lon)
+          : raster
+            ? decodeRasterSample(raster, layer, lat, lon)
+            : null
+        : null;
       const norm = decoded ? decoded.norm : 0;
       const value = decoded ? decoded.value : layer.vmin;
 

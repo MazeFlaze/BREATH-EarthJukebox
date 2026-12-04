@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type * as maplibregl from "maplibre-gl";
 import { AudioLines, Globe2, Lock, MapPin, Pause, Play, RotateCcw, X } from "lucide-react";
 import { getLayerDefinition } from "@/lib/breatheData";
-import { loadLayerRaster } from "@/lib/geosCfRaster";
+import { loadLayerScalarGrid } from "@/lib/geosCfRaster";
 import {
   advanceScanRipples,
   BASE_SWEEP_DURATION_SEC,
@@ -32,6 +32,7 @@ export interface MapScanOverlayProps {
   viewTick: number;
   layer: LayerKey;
   timeIndex: number;
+  timestamp?: string;
   polygon: GeoPoint[];
   boundaryGeometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon | null;
   mapping: SonificationMapping;
@@ -69,6 +70,7 @@ export function MapScanOverlay({
   viewTick,
   layer,
   timeIndex,
+  timestamp,
   polygon,
   boundaryGeometry,
   mapping,
@@ -159,13 +161,13 @@ export function MapScanOverlay({
     let cancelled = false;
     setReadout((prev) => ({ ...prev, loading: !gridRef.current }));
 
-    void loadLayerRaster(layer, timeIndex).then((raster) => {
-      if (cancelled || !raster || !map) return;
+    void loadLayerScalarGrid(layer, timeIndex, timestamp).then((scalarGrid) => {
+      if (cancelled || !scalarGrid || !map) return;
       const grid = buildScanFieldGrid({
         map,
         width: containerSize.width,
         height: containerSize.height,
-        raster,
+        scalarGrid,
         layer: layerDef,
         scope: effectiveScope,
         boundaryGeometry,
@@ -201,6 +203,7 @@ export function MapScanOverlay({
     layer,
     layerDef,
     timeIndex,
+    timestamp,
     effectiveScope,
     viewTick,
     containerSize.width,
