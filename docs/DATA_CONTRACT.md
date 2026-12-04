@@ -75,7 +75,8 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
 | `GET /api/v1/health` | — | `BackendHealthStatus` (`status`, `dataset_loaded`, `observations_count`, `active_variable`) | `BreatheContext.tsx` (`checkBackendHealth`) |
 | `GET /api/v1/datasets` | — | `List[DatasetSummary]` | `backendApi.ts` (`fetchDatasets`) |
 | `GET /api/v1/datasets/{dataset_id}/variables` | `dataset_id` | `List[VariableMeta]` | `backendApi.ts` (`fetchDatasetVariables`) |
-| `GET /api/v1/datasets/{dataset_id}/availability` | `dataset_id` | `DatasetAvailability` | `BreatheContext.tsx` (`fetchDatasetAvailability`) |
+| `GET /api/v1/datasets/{dataset_id}/availability` | `dataset_id` | `DatasetAvailability` | `BreatheContext.tsx` (`fetchDatasetAvailability`), `learn/page.tsx` |
+| `GET /api/v1/datasets/{dataset_id}/raster` | `variable`, `timestamp`, `stride` (`1..4`, default `2`) | `application/octet-stream` (`uint8` `0..254` = `[0,1]`, `255` = NaN; headers `X-Grid-Width`, `X-Grid-Height`, `X-Source-Timestamp`, `X-Source-Sha256`, `ETag`) | `raster-tile-worker.js`, `geosCfRaster.ts`, `MapScanOverlay.tsx` |
 | `POST /api/v1/datasets/{dataset_id}/sync` | `DatasetSyncRequest` (`latestHours`, `stepHours`, `scientificOnly`, `background`) | `DatasetSyncStatus` | `BreatheContext.tsx` (`syncNasaData`) / `backendApi.ts` (`triggerDatasetSync`) |
 | `GET /api/v1/datasets/{dataset_id}/sync/status` | `dataset_id` | `DatasetSyncStatus` | `BreatheContext.tsx` (`syncNasaData`) / `backendApi.ts` (`fetchDatasetSyncStatus`) |
 | `GET /api/v1/locations` | — | `List[LocationItem]` | `BreatheContext.tsx` (`fetchBackendLocations`) |
@@ -98,8 +99,8 @@ This contract governs every payload exchanged across the **Python FastAPI Backen
    - Next.js server routes `/api/v1/*` at runtime to `BACKEND_API_URL` (Docker Compose: `http://backend:8000`; Azure Container Apps: `https://<backend-fqdn>`; local default: `http://localhost:8000`), avoiding build-time URL lock-in and CORS fragility.
    - Setting `NEXT_PUBLIC_BACKEND_URL` explicitly bypasses the proxy cleanly when direct browser-to-API access is desired.
 2. **Offline Fallback & Circuit Breaker (`geosCfRaster.ts`):**
-   - `fetchBackendRegionStats` (3500 ms timeout) and `samplePolygonSeries` (5000 ms timeout) enter a 30 s cooldown upon backend error/timeout and automatically sample committed 1920x1080 equirectangular PNGs indexed by `frontend/public/images/geos-cf/manifest.json`.
-   - `samplePointSeries` attempts `GET /api/v1/jukebox/temporal` first before falling back seamlessly to offline PNG pixel sampling.
+   - `fetchBackendRegionStats` (3500 ms timeout), `samplePolygonSeries` (5000 ms timeout), live raster overlay tiles (`breathe-earth://overlay/...`), and `loadLayerScalarGrid` (`MapScanOverlay`) query the live backend (`/datasets/geos-cf-v2-aqc/raster` or `/jukebox/region`) first and enter a 30 s cooldown upon backend error/timeout, automatically falling back to committed 1920x1080 equirectangular PNGs indexed by `frontend/public/images/geos-cf/manifest.json`.
+   - `samplePointSeries` / `samplePointSeriesDetailed` accepts an optional dynamic 24h `{ start, end }` window (used by Learning Lab `/learn`) and falls back seamlessly to bundled `2026-11-12` offline PNG pixel sampling.
 3. **Data Pipeline & Repository Asset Governance (`backend/scripts/run_data_pipeline.py`):**
    - Unified orchestrator discovers the latest available NASA NCCS GEOS-CF v2 UTC date (`--date latest`), ingests NetCDF-4 granules into SQLite/PostgreSQL, refreshes `backend/src/data/eda_outputs/eda_summary_metrics.json`, and updates offline PNG maps (`render_geos_cf_maps.py`).
    - Heavy NetCDF-4 binaries (`*.nc4`) and regenerable EDA plots (`backend/src/data/eda_outputs/*.png`) are gitignored; the 40 equirectangular map PNGs (`frontend/public/images/geos-cf/*.png`) remain committed to preserve instant offline M4 map/sonification operation.
